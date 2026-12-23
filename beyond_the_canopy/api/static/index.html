@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Beyond the Canopy — Wildlife Field Assistant</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-name">beyond_the_canopy</span>
+        <span class="brand-sub">wildlife field assistant</span>
+      </div>
+      <div class="header-right">
+        <span id="location-pill" class="pill">Location: Not set</span>
+        <button id="gps-btn" class="btn secondary" onclick="useMyLocation()">Use My Location</button>
+        <span id="mode-pill" class="pill ok">ONLINE</span>
+        <button id="toggle-offline-btn" class="btn secondary">Go Offline</button>
+      </div>
+    </div>
+    <nav class="tabs" id="nav-tabs">
+      <button class="tab-btn active" data-view="identify">01 Identify</button>
+      <button class="tab-btn" data-view="ghost">02 Ghost Population</button>
+      <button class="tab-btn" data-view="habitat">03 Habitat &amp; Range</button>
+      <button class="tab-btn" data-view="unknown">04 Unknown Species</button>
+      <button class="tab-btn" data-view="sensors">05 Sensors &amp; Risk</button>
+      <button class="tab-btn" data-view="fusion">06 Combine &amp; Audio</button>
+      <button class="tab-btn" data-view="evaluator">07 AI Evaluator</button>
+      <button class="tab-btn" data-view="system">08 System &amp; Data</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- 01. IDENTIFY (Unified Photo + Audio + Thermal + Live Location Check) -->
+    <section id="view-identify" class="view active">
+      <div class="card">
+        <h2>Identify Wildlife — Photo, Sound, Video, or Live Capture</h2>
+        <p class="muted">Upload a file or use your camera/microphone directly. We show one clear primary decision per animal, with deeper forensic evidence tucked cleanly below.</p>
+
+        <div class="row" style="margin-bottom:10px;">
+          <button class="btn secondary" onclick="startLiveCamera()">Capture Live Photo</button>
+          <button class="btn secondary" id="mic-record-btn" onclick="toggleLiveMic()">Record Live Audio</button>
+          <span id="capture-status" class="muted mono" style="margin:0;font-size:0.76rem;"></span>
+        </div>
+
+        <div id="live-camera-box" style="display:none;margin:10px 0;">
+          <video id="live-video" autoplay playsinline style="width:100%;max-width:460px;border-radius:8px;border:1px solid var(--border);"></video>
+          <div class="row">
+            <button class="btn primary" onclick="snapCameraPhoto()">Take Snapshot &amp; Identify</button>
+            <button class="btn secondary" onclick="stopLiveCamera()">Close Camera</button>
+          </div>
+        </div>
+
+        <div class="dropzone" id="unified-dropzone">
+          <input type="file" id="unified-file" accept=".jpg,.jpeg,.png,.tif,.tiff,.wav,.flac,.mp3,.m4a,.mp4,.mov,.avi" />
+          <div class="muted" style="margin:0;">Supports JPG, PNG, TIFF (RGB / NIR / Thermal), WAV, FLAC, MP3, M4A, and MP4 / MOV / AVI Video</div>
+        </div>
+
+        <div class="row">
+          <select id="unified-type">
+            <option value="auto">Auto-detect file type</option>
+            <option value="image">Wildlife Photo (RGB)</option>
+            <option value="nir">Night-Vision / Infrared Photo (NIR)</option>
+            <option value="audio">Wildlife Sound / Audio</option>
+            <option value="video">Wildlife Video (Multi-Animal Tracking)</option>
+            <option value="thermal">Thermal Camera Image</option>
+          </select>
+          <input type="number" step="any" id="user-lat" placeholder="Latitude (optional)" style="width:155px;" />
+          <input type="number" step="any" id="user-lon" placeholder="Longitude (optional)" style="width:155px;" />
+          <input type="text" id="user-habitat" placeholder="Habitat (e.g. shola forest)" style="width:190px;" />
+          <button class="btn primary" onclick="identifyUpload()">Analyse Now</button>
+        </div>
+
+        <div id="identify-output" style="display:none;" class="result-panel">
+          <div class="grid-2">
+            <div id="preview-wrap">
+              <canvas id="identify-canvas" width="460" height="320"></canvas>
+              <div id="preview-caption" class="muted mono" style="margin-top:6px;font-size:0.75rem;"></div>
+            </div>
+            <div id="human-summary"></div>
+          </div>
+          <div id="biogeography-panel"></div>
+          <div id="deep-analysis-panel"></div>
+          <div id="feedback-bar" class="row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);"></div>
+          <details>
+            <summary>Expand raw technical JSON &amp; developer diagnostics</summary>
+            <div class="row" id="forensic-actions"></div>
+            <pre id="forensic-output" class="raw-json" style="display:none;"></pre>
+            <pre id="identify-raw" class="raw-json"></pre>
+          </details>
+        </div>
+      </div>
+
+      <div class="stats-row" id="dashboard-stats"></div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+          <h3 style="margin:0;">Recent Field Sightings</h3>
+          <button class="btn secondary" onclick="loadDashboard()">Refresh</button>
+        </div>
+        <div id="recent-observations"></div>
+      </div>
+    </section>
+
+    <!-- 02. GHOST POPULATION INTELLIGENCE & 30-UNIT FIELD VERIFICATION PLANNER -->
+    <section id="view-ghost" class="view">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+          <div>
+            <h2 style="margin:0 0 4px;">The Ghost Population — Sampling-Bias Correction &amp; Occupancy</h2>
+            <p class="muted" style="margin:0;">Multi-season dynamic occupancy HMM separating genuine local loss from firmware (F1→F2), rain, noise, and uptime bias. Runs 100% offline.</p>
+          </div>
+          <button class="btn primary" onclick="loadGhostPopulation()">Refresh Reports</button>
+        </div>
+        <div class="stats-row" id="ghost-kpi-row" style="margin-top:14px;"></div>
+        <div id="ghost-firmware-box"></div>
+      </div>
+
+      <div class="card">
+        <h3>Naive Raw Detections vs. Bias-Corrected Occupancy (By Region)</h3>
+        <p id="ghost-regional-note" class="muted">Loading live regional comparison from the dynamic occupancy model...</p>
+        <div id="ghost-regional-table"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+          <div>
+            <h3 style="margin:0 0 4px;">30-Unit Optimal Field-Verification Site Planner (SciPy MILP)</h3>
+            <p class="muted" style="margin:0;">Deterministic integer optimisation maximising expected information gain subject to &le;30 resource units and &ge;2 sites per region.</p>
+          </div>
+          <span id="ghost-budget-pill" class="pill ok">Budget: loading...</span>
+        </div>
+        <div id="ghost-plan-table"></div>
+      </div>
+    </section>
+
+    <!-- 07. AI EVALUATOR CENTRE -->
+    <section id="view-evaluator" class="view">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+          <div>
+            <h2 style="margin:0 0 4px;">AI Evaluator &amp; Verification Centre</h2>
+            <p class="muted" style="margin:0;">Machine-readable live audit of model registry, CAL/BLIND isolation, data-quality corrections, MILP constraints, active-learning governance, and offline readiness.</p>
+          </div>
+          <button class="btn primary" onclick="loadEvaluatorReport()">Run Live Audit</button>
+        </div>
+        <pre id="evaluator-json" class="raw-json" style="max-height:520px;margin-top:12px;">Click "Run Live Audit" to load live platform telemetry.</pre>
+      </div>
+    </section>
+
+    <!-- 02. HABITAT & RANGE -->
+    <section id="view-habitat" class="view">
+      <div class="card">
+        <h2>Species Habitat, Range &amp; Migration Checker</h2>
+        <p class="muted">Check any animal's natural habitats, regions where it lives, migration pattern, and whether it's native to your current coordinates.</p>
+        <div class="row">
+          <input type="text" id="range-species-query" placeholder="e.g. Bengal Tiger, Nilgiri Tahr, African Bush Elephant" style="min-width:280px;" />
+          <button class="btn primary" onclick="lookupSpeciesRange()">Check Habitat &amp; Range</button>
+        </div>
+        <div id="range-lookup-result"></div>
+      </div>
+
+      <div class="card">
+        <h3>Sightings, Sensors &amp; Risk Map</h3>
+        <p class="muted">Endangered species coordinates are automatically rounded in public views for safety.</p>
+        <canvas id="habitat-map-canvas" width="900" height="320"></canvas>
+        <div id="habitat-summary" class="muted mono" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="card">
+        <h3>Search Global Biodiversity Databases</h3>
+        <p class="muted">Supporting records from GBIF, iNaturalist, Xeno-canto, and eBird with full licence &amp; attribution tracking.</p>
+        <div class="row">
+          <select id="connector-provider">
+            <option value="gbif">GBIF</option>
+            <option value="inaturalist">iNaturalist</option>
+            <option value="xenocanto">Xeno-canto</option>
+            <option value="ebird">eBird</option>
+          </select>
+          <input type="text" id="connector-query" placeholder="Species or scientific name" style="min-width:240px;" />
+          <button class="btn primary" onclick="searchConnector()">Search</button>
+        </div>
+        <pre id="connector-result" class="raw-json" style="display:none;"></pre>
+      </div>
+    </section>
+
+    <!-- 03. UNKNOWN SPECIES RESEARCH CENTRE -->
+    <section id="view-unknown" class="view">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-top:0;">
+          <div>
+            <h2 style="margin:0 0 4px;">Unknown Species Research Centre</h2>
+            <p class="muted" style="margin:0;">Unusual sightings that don't match known species are grouped here for human review — never forced into a wrong label.</p>
+          </div>
+          <div class="row" style="margin:0;">
+            <button class="btn primary" onclick="runClustering('audio')">Cluster Sounds</button>
+            <button class="btn secondary" onclick="runClustering('image')">Cluster Photos</button>
+          </div>
+        </div>
+        <canvas id="cluster-umap-canvas" width="900" height="240" style="margin-top:14px;"></canvas>
+        <div id="research-cases-list" style="margin-top:14px;"></div>
+      </div>
+    </section>
+
+    <!-- 04. SENSORS & ECOLOGICAL RISK -->
+    <section id="view-sensors" class="view">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Register Field Hardware</h3>
+          <p class="muted">Microphones, ultrasonic bat detectors (preserves sample rate), thermal cameras, weather &amp; GPS sensors.</p>
+          <div class="row">
+            <input type="text" id="sensor-id" placeholder="Sensor ID (e.g. BAT-01)" />
+            <select id="sensor-type"></select>
+            <input type="number" id="sensor-sr" placeholder="Sample Rate Hz" style="width:150px;" />
+            <button class="btn primary" onclick="registerSensor()">Register</button>
+          </div>
+          <h3 style="margin-top:16px;">Import Sensor CSV Log</h3>
+          <div class="row">
+            <input type="file" id="sensor-csv-file" accept=".csv" />
+            <button class="btn secondary" onclick="importSensorCsv()">Import CSV</button>
+          </div>
+          <div id="sensor-result" class="muted mono"></div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-top:0;">
+            <h3 style="margin:0;">Environmental Risk Alerts</h3>
+            <button class="btn primary" onclick="analyzeRisks()">Scan Sensor Baselines</button>
+          </div>
+          <p class="muted">Flags real statistical anomalies from recorded sensors — never invents dangers from missing data.</p>
+          <div id="risk-events-list" class="muted">No risk alerts detected yet.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Registered Sensors</h3>
+        <div id="sensor-devices-list"></div>
+      </div>
+    </section>
+
+    <!-- 05. COMBINE EVIDENCE (MULTIMODAL FUSION + SPECTROGRAM) -->
+    <section id="view-fusion" class="view">
+      <div class="grid-2">
+        <div class="card">
+          <h3>Combine Matching Evidence</h3>
+          <p class="muted">Links photo, audio, thermal, and sensor sightings recorded near the same time and place — keeping all 5 evidence scores separate.</p>
+          <div class="row">
+            <input type="text" id="fuse-obs-id" placeholder="Observation ID" />
+            <input type="number" id="fuse-time-tol" value="300" style="width:110px;" title="Seconds" />
+            <input type="number" id="fuse-dist-tol" value="500" style="width:110px;" title="Meters" />
+            <button class="btn primary" onclick="runFusion()">Combine</button>
+          </div>
+          <pre id="fusion-result" class="raw-json" style="display:none;"></pre>
+        </div>
+
+        <div class="card">
+          <h3>Audio Spectrogram Inspector</h3>
+          <p class="muted">Inspect time-frequency energy and vocalization regions for any audio sighting.</p>
+          <div class="row">
+            <input type="text" id="spec-obs-id" placeholder="Audio Observation ID" />
+            <button class="btn primary" onclick="loadSpectrogram()">Show Spectrogram</button>
+          </div>
+          <canvas id="spectrogram-canvas" width="520" height="220"></canvas>
+          <div id="spec-meta" class="muted mono" style="margin-top:6px;font-size:0.75rem;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 06. SYSTEM & DATA -->
+    <section id="view-system" class="view">
+      <div class="grid-2">
+        <div class="card">
+          <h3>AI Models &amp; Hardware</h3>
+          <div id="models-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-top:0;">
+            <h3 style="margin:0;">Adaption Labs Active Learning</h3>
+            <button class="btn secondary" onclick="exportAdaptionDataset()">Export Cases (JSONL)</button>
+          </div>
+          <p class="muted">Optional research workflow. Local BioCLIP, YOLOv8n, and PANNs run independently without cloud keys.</p>
+          <div id="adaption-health" class="muted mono" style="font-size:0.78rem;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Train &amp; Adapt AI on Any Custom Wildlife Dataset (Local GPU)</h3>
+        <p class="muted">Point to any local dataset folder (class subfolders) or CSV/JSON/JSONL manifest. Extracts BioCLIP/OpenCLIP or PANNs embeddings on GPU, runs stratified validation, and promotes a calibrated specialist head.</p>
+        <div class="row">
+          <input type="text" id="train-ds-path" placeholder="Dataset folder or manifest CSV/JSONL path" style="min-width:290px;" />
+          <select id="train-modality">
+            <option value="image">Image Specialist (BioCLIP + OpenCLIP)</option>
+            <option value="audio">Audio Specialist (PANNs CNN14)</option>
+          </select>
+          <button class="btn primary" onclick="trainCustomDataset()">Train &amp; Adapt Now</button>
+        </div>
+        <pre id="train-result" class="raw-json" style="display:none;"></pre>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Scan Any Local Dataset Folder</h3>
+          <p class="muted">Automatically detects CSV, JSON, JSONL, XLSX, SQLite, images, and audio without needing class folders.</p>
+          <div class="row">
+            <input type="text" id="ds-path" placeholder="Folder path (e.g. ./data)" />
+            <button class="btn primary" onclick="discoverDataset()">Scan Folder</button>
+          </div>
+          <pre id="dataset-discover-result" class="raw-json" style="display:none;"></pre>
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-top:0;">
+            <h3 style="margin:0;">Timestamped Backups</h3>
+            <button class="btn primary" onclick="createBackup()">Create Backup</button>
+          </div>
+          <p class="muted">Creates SHA-256 verified database snapshots without overwriting earlier archives.</p>
+          <div id="backups-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

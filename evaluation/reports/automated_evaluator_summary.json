@@ -1,0 +1,25 @@
+{
+  "project": "Beyond the Canopy \u2014 V2 + The Ghost Population",
+  "pytest_passed": true,
+  "secret_hygiene": {
+    "passed": true,
+    "violations": []
+  },
+  "ghost_population_verification": {
+    "passed": true,
+    "checks": {
+      "exact_60_cal_60_blind": true,
+      "zero_blind_leakage": true,
+      "hmm_beats_naive_auroc": true,
+      "milp_budget_le_30": true,
+      "milp_min_2_per_region": true,
+      "milp_constraints_validated": true
+    },
+    "cal_cv_auroc": 0.9591,
+    "cal_cv_brier": 0.0874,
+    "naive_auroc": 0.8903,
+    "selected_sites_count": 24,
+    "budget_used": 30
+  },
+  "overall_pass": true
+}

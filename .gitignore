@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets & Environment
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+
+# Local Data, Databases, Backups & Model Weights
+data/
+storage/
+backups/
+models_cache/
+evaluation_output/
+*.pt
+*.pth
+*.onnx
+*.tflite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs & OS
+logs/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,28 @@
+{
+  "manifest_version": "1.0",
+  "project": "Beyond the Canopy",
+  "detected_preexisting_datasets": [],
+  "notes": "Workspace was initialized from an empty directory. Use POST /api/system/datasets/discover or the Data & Dataset Management view to profile local datasets and automatically record licences and attribution in the data_provenance table.",
+  "external_connectors_supported": [
+    {
+      "provider": "gbif",
+      "url": "https://www.gbif.org/",
+      "attribution_policy": "Preserves rightsHolder / institutionCode and datasetKey per record."
+    },
+    {
+      "provider": "inaturalist",
+      "url": "https://www.inaturalist.org/",
+      "attribution_policy": "Preserves observer attribution, license_code, and quality_grade."
+    },
+    {
+      "provider": "xenocanto",
+      "url": "https://xeno-canto.org/",
+      "attribution_policy": "Preserves recordist attribution, recording licence, and quality rating."
+    },
+    {
+      "provider": "ebird",
+      "url": "https://ebird.org/",
+      "attribution_policy": "Requires EBIRD_API_KEY; attributes Cornell Lab of Ornithology / eBird."
+    }
+  ]
+}
