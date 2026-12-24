@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from beyond_the_canopy.ghost_population.cleaning import clean_and_validate_ghost_datasets
@@ -39,11 +39,81 @@ def _read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _find_ghost_archive() -> Path | None:
+    """Locate the Ghost Population ZIP archive in portable workspace, data, env, or Downloads directories."""
+    import os
+
+    search_dirs: list[Path] = [
+        BASE_DIR,
+        Path.cwd(),
+        Path.cwd() / "datasets",
+        Path.home() / "Downloads",
+    ]
+    env_zip = os.getenv("BTC_GHOST_ZIP", "").strip()
+    if env_zip and Path(env_zip).exists():
+        return Path(env_zip)
+    for d in search_dirs:
+        if not d.exists():
+            continue
+        for pattern in ("*GHOST*.zip", "*ghost*.zip", "*.zip"):
+            zips = sorted(d.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+            for zp in zips:
+                try:
+                    import zipfile
+
+                    with zipfile.ZipFile(zp, "r") as zf:
+                        names = [Path(n).name.lower() for n in zf.namelist()]
+                        if "sites.csv" in names and "detector_outputs.csv" in names:
+                            return zp
+                except Exception:
+                    continue
+    return None
+
+
+@router.post("/upload-zip")
+async def upload_and_run_ghost_zip(
+    file: UploadFile = File(...),
+    budget: float = 30.0,
+    min_per_region: int = 2,
+) -> dict[str, Any]:
+    """Upload PS2_THE_GHOST_POPULATION_Datasets_Final.zip directly from the UI and run the full offline pipeline."""
+    fname = file.filename or "ghost_population.zip"
+    if not fname.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="Please upload a .zip archive containing the Ghost Population CSVs.")
+    content = await file.read()
+    if not content or len(content) > 100 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Archive is empty or exceeds 100 MB limit.")
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    saved_zip = BASE_DIR / "uploaded_ghost_dataset.zip"
+    saved_zip.write_bytes(content)
+    try:
+        ds = clean_and_validate_ghost_datasets(
+            raw_dir=RAW_DIR, processed_dir=PROC_DIR, manifest_dir=MAN_DIR, archive_path=saved_zip
+        )
+        occ = run_multi_season_occupancy_pipeline(ds, reports_dir=REP_DIR)
+        bias = analyze_ghost_population_trends(occ.predictions, reports_dir=REP_DIR)
+        plan = optimize_field_verification_sites(
+            occ.predictions, ds.sites, budget=budget, min_per_region=min_per_region, reports_dir=REP_DIR
+        )
+        return {
+            "status": "completed",
+            "offline_capable": True,
+            "cal_validation_report": occ.cal_cv_report,
+            "field_verification_plan": plan,
+            "sampling_bias_summary": {"regional_summary": bias["regional_summary"]},
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @router.post("/run")
 def run_full_ghost_population_pipeline(budget: float = 30.0, min_per_region: int = 2) -> dict[str, Any]:
     """Execute full offline Ghost Population cleaning, dynamic occupancy HMM, bias discovery & MILP optimisation."""
     try:
-        ds = clean_and_validate_ghost_datasets(raw_dir=RAW_DIR, processed_dir=PROC_DIR, manifest_dir=MAN_DIR)
+        archive: Path | None = None if (RAW_DIR / "sites.csv").exists() else _find_ghost_archive()
+        ds = clean_and_validate_ghost_datasets(
+            raw_dir=RAW_DIR, processed_dir=PROC_DIR, manifest_dir=MAN_DIR, archive_path=archive
+        )
         occ = run_multi_season_occupancy_pipeline(ds, reports_dir=REP_DIR)
         bias = analyze_ghost_population_trends(occ.predictions, reports_dir=REP_DIR)
         plan = optimize_field_verification_sites(

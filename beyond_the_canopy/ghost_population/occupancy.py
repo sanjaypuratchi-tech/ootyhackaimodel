@@ -77,6 +77,12 @@ def _build_survey_feature_frame(ds: CleanedGhostDatasets) -> pd.DataFrame:
 
     # Valid model score strictly inside [0, 1] (out-of-range flagged values excluded from score likelihood)
     m["model_score_valid"] = m["model_score"].where((m["model_score"] >= 0.0) & (m["model_score"] <= 1.0))
+    if "event_count_valid" in m.columns:
+        m["log_event_count"] = np.log1p(m["event_count_valid"].clip(lower=0.0))
+    elif "event_count" in m.columns:
+        m["log_event_count"] = np.log1p(m["event_count"].where(m["event_count"] >= 0.0))
+    else:
+        m["log_event_count"] = 0.0
     return m
 
 
@@ -129,6 +135,7 @@ DET_FEATURES = [
     "is_night",
     "suitability",
     "suit_x_active",
+    "log_event_count",
 ]
 
 
@@ -142,6 +149,7 @@ class DynamicOccupancyHMM:
         self._p11_model = LogisticRegression(max_iter=600, C=1.0)
         self._p10_model = LogisticRegression(max_iter=600, C=1.0)
         self._score_params: dict[tuple[int, int], tuple[float, float]] = {}  # (occ, is_f2) -> (mean, std)
+        self._score_params_mod: dict[tuple[int, int, int], tuple[float, float]] = {}  # (occ, is_f2, is_audio) -> (mean, std)
 
         self._occ0_scaler = StandardScaler()
         self._occ0_model = LogisticRegression(max_iter=600, C=0.8)
@@ -169,7 +177,7 @@ class DynamicOccupancyHMM:
         self._p11_model.fit(X_scaled[occ_mask], obs_df.loc[occ_mask, "reported_detection"].astype(int))
         self._p10_model.fit(X_scaled[unocc_mask], obs_df.loc[unocc_mask, "reported_detection"].astype(int))
 
-        # Fit continuous model_score Gaussian likelihood per (occupied, firmware) on valid [0,1] scores
+        # Fit continuous model_score Gaussian likelihood per (occupied, firmware) and per (occupied, firmware, modality)
         valid_scores = surv_cal[surv_cal["model_score_valid"].notna()]
         for occ in (0, 1):
             for f2 in (0, 1):
@@ -177,6 +185,16 @@ class DynamicOccupancyHMM:
                 mu = float(sub.mean()) if len(sub) > 5 else (0.35 if occ == 1 else 0.18)
                 sd = float(max(0.08, sub.std())) if len(sub) > 5 else 0.20
                 self._score_params[(occ, f2)] = (mu, sd)
+                for is_aud in (0, 1):
+                    sub_m = valid_scores[
+                        (valid_scores["occupied"] == occ)
+                        & (valid_scores["is_f2"] == f2)
+                        & (valid_scores["is_audio"] == is_aud)
+                    ]["model_score_valid"]
+                    if len(sub_m) > 5:
+                        self._score_params_mod[(occ, f2, is_aud)] = (float(sub_m.mean()), float(max(0.08, sub_m.std())))
+                    else:
+                        self._score_params_mod[(occ, f2, is_aud)] = (mu, sd)
 
         # Record explicit firmware F1 vs F2 calibration effect
         f1_idx = DET_FEATURES.index("is_f2")
@@ -243,16 +261,18 @@ class DynamicOccupancyHMM:
         ll1[obs_y] = y[obs_y] * np.log(p11[obs_y]) + (1.0 - y[obs_y]) * np.log(1.0 - p11[obs_y])
         ll0[obs_y] = y[obs_y] * np.log(p10[obs_y]) + (1.0 - y[obs_y]) * np.log(1.0 - p10[obs_y])
 
-        # Add continuous model_score Gaussian log-likelihood (tempered by score_weight to avoid double-counting)
+        # Add continuous model_score Gaussian log-likelihood stratified by (occ, firmware, modality)
         sc = surv_all["model_score_valid"].to_numpy(dtype=np.float64)
         is_f2 = surv_all["is_f2"].to_numpy(dtype=int)
+        is_aud_arr = surv_all["is_audio"].to_numpy(dtype=int)
         obs_sc = ~np.isnan(sc)
         for occ, arr in ((1, ll1), (0, ll0)):
             for f2_val in (0, 1):
-                mask = obs_sc & (is_f2 == f2_val)
-                if np.any(mask):
-                    mu, sd = self._score_params[(occ, f2_val)]
-                    arr[mask] += self.score_weight * (-0.5 * ((sc[mask] - mu) / sd) ** 2 - np.log(sd))
+                for aud_val in (0, 1):
+                    mask = obs_sc & (is_f2 == f2_val) & (is_aud_arr == aud_val)
+                    if np.any(mask):
+                        mu, sd = self._score_params_mod.get((occ, f2_val, aud_val), self._score_params[(occ, f2_val)])
+                        arr[mask] += self.score_weight * (-0.5 * ((sc[mask] - mu) / sd) ** 2 - np.log(sd))
 
         tmp = pd.DataFrame(
             {

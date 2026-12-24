@@ -16,6 +16,9 @@ from sqlalchemy.orm import Session
 
 from beyond_the_canopy.config import get_settings
 from beyond_the_canopy.db.models import EvidenceLink, Observation, Prediction
+from beyond_the_canopy.intelligence.biogeography import analyze_species_biogeography
+
+_NON_PREDICTIVE_CATEGORIES = {"sensor_only", "embedding_extracted"}
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -106,6 +109,8 @@ def fuse_observations(
     novelties: list[float] = []
     qualities: list[float] = []
 
+    species_sci: dict[str, str | None] = {}
+    modality_qualities: dict[str, list[float]] = {}
     obs_by_id = {o.id: o for o in all_obs}
     for p in preds:
         mod = obs_by_id[p.observation_id].modality
@@ -121,14 +126,17 @@ def fuse_observations(
                 "quality_score": p.quality_score,
             }
         )
-        if p.decision_category != "sensor_only":
+        if p.decision_category not in _NON_PREDICTIVE_CATEGORIES:
             confidences.append(p.confidence_score)
             if p.novelty_score is not None:
                 novelties.append(p.novelty_score)
             if p.quality_score is not None:
                 qualities.append(p.quality_score)
+                modality_qualities.setdefault(mod, []).append(p.quality_score)
             if p.candidate_species:
                 species_votes.setdefault(p.candidate_species, []).append(p.confidence_score)
+                if p.scientific_name and p.candidate_species not in species_sci:
+                    species_sci[p.candidate_species] = p.scientific_name
 
     # Agreement & conflict detection across modalities
     conflicts: list[str] = []
@@ -148,19 +156,51 @@ def fuse_observations(
         agreement_score = 0.75
         agreement_status = "consistent_no_conflict"
 
-    # Ecological consistency based on available location/habitat metadata
-    has_location = any(o.latitude is not None and o.longitude is not None for o in all_obs)
-    has_habitat = any(bool(o.habitat) for o in all_obs)
-    if has_location and has_habitat:
-        ecological_consistency = 0.85
-    elif has_location or has_habitat:
-        ecological_consistency = 0.65
-    else:
-        ecological_consistency = None
+    top_species = None
+    if species_votes:
+        top_species = max(species_votes.items(), key=lambda kv: sum(kv[1]) / len(kv[1]))[0]
 
-    # Modality contribution weights
-    weight = round(1.0 / max(1, len(modalities_present)), 4)
-    contribution_weights = {m: weight for m in modalities_present}
+    # Ecological consistency grounded in biogeographic range & habitat verification
+    lat_obs = next((o.latitude for o in all_obs if o.latitude is not None and o.longitude is not None), None)
+    lon_obs = next((o.longitude for o in all_obs if o.latitude is not None and o.longitude is not None), None)
+    hab_obs = next((o.habitat for o in all_obs if o.habitat), None)
+    has_location = lat_obs is not None and lon_obs is not None
+    has_habitat = bool(hab_obs)
+    ecological_consistency: float | None = None
+    if top_species and (has_location or has_habitat):
+        bio = analyze_species_biogeography(
+            common_name=top_species,
+            scientific_name=species_sci.get(top_species),
+            latitude=lat_obs,
+            longitude=lon_obs,
+            observed_habitat=hab_obs,
+        )
+        if bio is not None:
+            status_scores = {
+                "native_to_area": 0.95,
+                "migratory_or_range_edge": 0.70,
+                "outside_natural_range": 0.25,
+            }
+            base_eco = status_scores.get(str(bio.get("location_status")), 0.75)
+            hab_match = bio.get("habitat_match")
+            if hab_match is True:
+                base_eco = min(1.0, base_eco + 0.05)
+            elif hab_match is False:
+                base_eco = max(0.10, base_eco - 0.15)
+            ecological_consistency = round(base_eco, 4)
+    if ecological_consistency is None:
+        if has_location and has_habitat:
+            ecological_consistency = 0.85
+        elif has_location or has_habitat:
+            ecological_consistency = 0.65
+
+    # Quality-weighted modality contribution weights (uniform fallback when quality unavailable)
+    raw_weights = {
+        m: (sum(modality_qualities[m]) / len(modality_qualities[m]) if modality_qualities.get(m) else 0.5)
+        for m in modalities_present
+    }
+    w_sum = sum(raw_weights.values()) or 1.0
+    contribution_weights = {m: round(w / w_sum, 4) for m, w in raw_weights.items()}
 
     # Persist EvidenceLinks for matched peers
     for peer, reason, t_delta, dist in matches:
@@ -183,10 +223,6 @@ def fuse_observations(
                 )
             )
     session.flush()
-
-    top_species = None
-    if species_votes:
-        top_species = max(species_votes.items(), key=lambda kv: sum(kv[1]) / len(kv[1]))[0]
 
     return {
         "primary_observation_id": primary.id,

@@ -43,6 +43,19 @@ from beyond_the_canopy.services.connectivity import get_connectivity_manager
 router = APIRouter(prefix="/api/system", tags=["system"])
 
 
+def _validate_allowed_path(raw_path: str, allowed_roots: list[Path], label: str = "path") -> Path:
+    """Resolve a user-supplied path and verify it stays within one of the allowed base directories."""
+    candidate = Path(raw_path).expanduser().resolve()
+    for root in allowed_roots:
+        resolved_root = root.resolve()
+        if candidate == resolved_root or resolved_root in candidate.parents:
+            return candidate
+    raise HTTPException(
+        status_code=403,
+        detail=f"Access denied: {label} must reside inside an allowed workspace or data directory.",
+    )
+
+
 class ConnectivityToggle(BaseModel):
     offline_mode: bool
 
@@ -165,10 +178,12 @@ def create_adaption_experiment(
     session.commit()
     return {
         "id": exp.id,
+        "external_experiment_id": exp.external_experiment_id,
         "experiment_name": exp.experiment_name,
         "workflow_type": exp.workflow_type,
         "status": exp.status,
         "user_upload_approved": exp.user_upload_approved,
+        "config_json": exp.config_json,
         "error_message": exp.error_message,
     }
 
@@ -221,17 +236,29 @@ def trigger_backup(session: Session = Depends(get_db)) -> dict[str, Any]:
 
 @router.post("/backups/verify")
 def verify_backup(payload: BackupVerifyRequest) -> dict[str, Any]:
+    settings = get_settings()
+    safe_path = _validate_allowed_path(
+        payload.backup_path,
+        [settings.backup_dir],
+        label="backup_path",
+    )
     try:
-        return verify_and_restore_backup(payload.backup_path, restore_db_target=None)
+        return verify_and_restore_backup(safe_path, restore_db_target=None)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/datasets/discover")
 def run_dataset_discovery(payload: DatasetDiscoverRequest, session: Session = Depends(get_db)) -> dict[str, Any]:
+    settings = get_settings()
+    safe_root = _validate_allowed_path(
+        payload.root_path,
+        [settings.data_dir, settings.storage_dir, settings.data_dir.resolve().parent, Path.cwd()],
+        label="root_path",
+    )
     try:
         manifest, ds = discover_dataset(
-            root_dir=Path(payload.root_path),
+            root_dir=safe_root,
             dataset_name=payload.dataset_name,
             session=session,
             licence=payload.licence,
@@ -394,9 +421,15 @@ def train_on_custom_dataset(payload: LocalTrainRequest) -> dict[str, Any]:
     """Train & evaluate a calibrated local GPU specialist head on ANY user-provided wildlife dataset."""
     from beyond_the_canopy.training.local_trainer import train_local_specialist_head
 
+    settings = get_settings()
+    safe_dataset = _validate_allowed_path(
+        payload.dataset_path,
+        [settings.data_dir, settings.storage_dir, settings.data_dir.resolve().parent, Path.cwd()],
+        label="dataset_path",
+    )
     try:
         return train_local_specialist_head(
-            dataset_path=payload.dataset_path,
+            dataset_path=safe_dataset,
             modality=payload.modality,
             experiment_name=payload.experiment_name,
             auto_promote=payload.auto_promote,

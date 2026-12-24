@@ -391,6 +391,7 @@ class VisionRecognitionAdapter(BaseModelAdapter):
         passes_run = 1
 
         # Pass 2: Fine-grained OpenCLIP ViT-B-16 across the SAME anatomical views, fused in LOGIT/SIMILARITY SPACE!
+        dual_model_agreement: float | None = None
         if self._has_clip2 and self._clip2_model is not None:
             passes_run = 2
             _, c2_sims = self._encode_views(self._clip2_model, self._clip2_preprocess, self._clip2_text_features, views)
@@ -403,6 +404,18 @@ class VisionRecognitionAdapter(BaseModelAdapter):
             w_bio, w_c2 = (0.45, 0.55) if spectrum_type == "nir" else (0.58, 0.42)
             fused_z = w_bio * bio_z + w_c2 * c2_z
             cos_sims = w_bio * bio_sims + w_c2 * c2_sims
+
+            # Measure cross-backbone consensus between BioCLIP and OpenCLIP
+            bio_top_idx = int(np.argmax(bio_sims))
+            c2_top_idx = int(np.argmax(c2_sims))
+            if bio_top_idx == c2_top_idx:
+                dual_model_agreement = 1.0
+            else:
+                denom = max(float(bio_sims[bio_top_idx]), float(c2_sims[c2_top_idx]), 1e-6)
+                dual_model_agreement = round(
+                    max(0.0, min(1.0, float(cos_sims[int(np.argmax(fused_z))]) / denom)),
+                    4,
+                )
 
             # Calibrated temperature on fused cosine similarities (logit-space softmax -> consensus winner ALWAYS #1!)
             logits = (fused_z * 2.15) + (cos_sims * 28.0)
@@ -422,10 +435,16 @@ class VisionRecognitionAdapter(BaseModelAdapter):
         top_prob = float(probs[top_idx])
         top_sim = float(cos_sims[top_idx])
         margin = float(top_prob - float(probs[second_idx]))
+        bg_prob_sum = float(sum(probs[i] for i, sp in enumerate(SPECIES_BANK) if sp.is_non_animal))
 
         eps = 1e-12
         entropy = float(-np.sum(probs * np.log(probs + eps)) / np.log(len(probs)))
-        novelty = round(min(1.0, max(0.0, 0.55 * (1.0 - top_prob) + 0.45 * entropy)), 4)
+        # Raw cosine energy novelty prevents overconfident z-score spikes on low-similarity OOD inputs
+        energy_novelty = round(max(0.0, min(1.0, 1.0 - (top_sim - 0.16) / 0.18)), 4)
+        novelty = round(
+            min(1.0, max(0.0, 0.45 * (1.0 - top_prob) + 0.35 * entropy + 0.20 * energy_novelty)),
+            4,
+        )
 
         top_candidates = [
             {
@@ -449,16 +468,17 @@ class VisionRecognitionAdapter(BaseModelAdapter):
             cand_common, cand_sci = None, None
             review = True
             summary = "This image is too degraded or obstructed to identify reliably." + restoration_note
-        elif top_sp.is_non_animal and top_prob >= 0.35:
+        elif (top_sp.is_non_animal and top_prob >= 0.35) or bg_prob_sum >= 0.48:
             decision = "environmental_noise"
             cand_common, cand_sci = None, None
             review = False
             novelty = round(min(0.35, novelty), 4)
-            summary = f"Background scene detected ({top_sp.common_name.lower()}) with no clear animal visible."
+            bg_label = top_sp.common_name.lower() if top_sp.is_non_animal else "non-animal background scene"
+            summary = f"Background scene detected ({bg_label}, aggregate background probability {bg_prob_sum * 100:.0f}%) with no clear animal visible."
         elif top_prob >= 0.30 and top_sim >= 0.21:
             decision = "known_species"
             cand_common, cand_sci = top_sp.common_name, top_sp.scientific_name
-            review = top_prob < 0.60 or margin < 0.12
+            review = top_prob < 0.60 or margin < 0.12 or (dual_model_agreement is not None and dual_model_agreement < 0.75)
             summary = (
                 f"Identified as {top_sp.common_name} ({top_sp.scientific_name}) with {top_prob * 100:.0f}% confidence."
                 + restoration_note
@@ -495,6 +515,42 @@ class VisionRecognitionAdapter(BaseModelAdapter):
         except Exception:
             pass
 
+        # Elimination & reasoning ledger (explains why top-1 won and why runners-up were ruled out)
+        eliminated = [
+            f"{c['common_name']} (prob {c['probability'] * 100:.1f}%, cos {c['cosine_similarity']:.3f}, delta -{(top_prob - c['probability']) * 100:.1f}%)"
+            for c in top_candidates[1:5]
+        ]
+        diagnostic_report = {
+            "decision_category": decision,
+            "quality_score": quality_score,
+            "blur_score": round(blur_score, 4),
+            "spectrum_type": spectrum_type,
+            "top_similarity": round(top_sim, 4),
+            "margin_top1_top2": round(margin, 4),
+            "normalized_entropy": round(entropy, 4),
+            "energy_novelty": energy_novelty,
+            "background_probability_sum": round(bg_prob_sum, 4),
+            "dual_model_agreement": dual_model_agreement,
+            "why_unidentified_or_flagged": (
+                None
+                if decision == "known_species" and not review
+                else (
+                    f"Image quality too low (quality={quality_score:.2f}, blur={blur_score:.2f})."
+                    if decision == "low_quality"
+                    else (
+                        f"Non-animal background scene (aggregate background prob={bg_prob_sum:.2f})."
+                        if decision == "environmental_noise"
+                        else (
+                            f"Below open-set acceptance thresholds (prob={top_prob:.2f} < 0.30 or cosine={top_sim:.3f} < 0.21; entropy={entropy:.2f}, energy_novelty={energy_novelty:.2f}). Closest reference was {top_sp.common_name}."
+                            if decision == "unfamiliar_biological_pattern"
+                            else f"Accepted with review flag (prob={top_prob:.2f}, margin={margin:.2f}, agreement={dual_model_agreement})."
+                        )
+                    )
+                )
+            ),
+            "candidates_eliminated": eliminated,
+        }
+
         pred = CandidatePrediction(
             decision_category=decision,
             candidate_species=cand_common,
@@ -514,7 +570,11 @@ class VisionRecognitionAdapter(BaseModelAdapter):
                 "cosine_similarity": round(top_sim, 4),
                 "margin_top1_top2": round(margin, 4),
                 "normalized_entropy": round(entropy, 4),
+                "energy_novelty": energy_novelty,
+                "background_probability_sum": round(bg_prob_sum, 4),
+                "dual_model_agreement": dual_model_agreement,
                 "top_5_candidates": top_candidates,
+                "diagnostic_report": diagnostic_report,
                 "specialist_adapter": specialist_info,
                 "region": region_info,
                 "spectrum_type": spectrum_type,
@@ -565,7 +625,7 @@ class VisionRecognitionAdapter(BaseModelAdapter):
 
         if self._has_bioclip:
             if yolo_regions:
-                for reg in yolo_regions[:4]:
+                for reg in yolo_regions[:8]:
                     x1, y1, x2, y2 = reg["bbox_norm"]
                     crop = rgb.crop((int(x1 * width), int(y1 * height), int(x2 * width), int(y2 * height)))
                     if crop.width >= 16 and crop.height >= 16:

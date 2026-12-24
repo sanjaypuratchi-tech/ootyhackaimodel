@@ -25,6 +25,7 @@ from scipy import signal as scipy_signal
 
 from beyond_the_canopy.config import get_settings
 from beyond_the_canopy.logging_config import get_logger
+from beyond_the_canopy.models.audio_wildlife_bank import AUDIO_WILDLIFE_BANK
 from beyond_the_canopy.models.base import BaseModelAdapter, CandidatePrediction, InferenceOutput, ModelInfo
 
 logger = get_logger("models.audio")
@@ -50,9 +51,9 @@ _AUDIOSET_TAXON_MAP: list[tuple[tuple[str, ...], str, str | None]] = [
     (("crow", "caw", "raven"), "House Crow", "Corvus splendens"),
     (("pigeon", "dove", "coo"), "Rock Pigeon", "Columba livia"),
     (("duck", "quack"), "Mallard Duck", "Anas platyrhynchos"),
-    (("goose", "honk"), "Wild Goose", "Anas platyrhynchos"),
+    (("goose", "honk"), "Wild Goose", "Anser anser"),
     (("frog", "croak"), "Indian Bullfrog", "Hoplobatrachus tigerinus"),
-    (("cricket",), "Field Cricket (Gryllidae)", "Anax imperator"),
+    (("cricket",), "Field Cricket (Gryllidae)", None),
     (("bee", "wasp"), "Honeybee / Wasp", "Apis mellifera"),
     (("mosquito",), "Mosquito (Culicidae)", None),
     (("cicada", "insect"), "Forest Insect / Cicada", None),
@@ -122,13 +123,69 @@ def _resolve_audioset_taxon(
     peak_freq_hz: float = 0.0,
     spectral_centroid_hz: float = 0.0,
 ) -> tuple[str | None, str | None, float, str | None, str | None]:
-    """Scan Top-8 PANNs/AST events + measured spectral acoustics to resolve exact wildlife taxon."""
+    """Scan Top-8 PANNs/AST events + measured spectral acoustics to resolve exact wildlife taxon.
+
+    Explicitly accounts for species missing from AudioSet-527 (e.g. Asian Elephant trumpets
+    which fire Shofar/Trumpet/Wind-instrument + Screaming with low Music, and Monkey/Primate
+    calls which fire Animal + Squeak/Chatter/Screaming).
+    """
+    if not events:
+        return None, None, 0.0, None, None
+
+    top_score = float(events[0]["score"])
+    scores_by_lbl = {str(e["label"]).lower(): float(e["score"]) for e in events}
+
+    def _max_matching(keys: tuple[str, ...]) -> tuple[float, str | None]:
+        best_s, best_l = 0.0, None
+        for ev in events:
+            l_low = str(ev["label"]).lower()
+            sc = float(ev["score"])
+            if any(k in l_low for k in keys) and sc > best_s:
+                best_s, best_l = sc, str(ev["label"])
+        return best_s, best_l
+
+    music_sc, _ = _max_matching(("music", "musical instrument", "orchestra", "jazz"))
+    brass_sc, brass_lbl = _max_matching(("trumpet", "shofar", "brass instrument", "wind instrument", "french horn", "trombone"))
+    animal_sc, _ = _max_matching(("animal", "wild animals", "roar", "screaming", "groan", "snort", "bellow"))
+    primate_cue_sc, primate_lbl = _max_matching(("chatter", "squeak", "screaming", "screech", "whoop", "cackle", "monkey", "primate"))
+
+    # 1. Elephant trumpet bioacoustic signature (AudioSet lacks an 'Elephant' class and maps
+    #    real elephant trumpets to Shofar/Trumpet/Wind instrument + Screaming with low Music)
+    if brass_sc >= 0.09 and music_sc < 0.30:
+        has_elephant_acoustics = (
+            (animal_sc >= 0.08 or "shofar" in scores_by_lbl)
+            and (250.0 <= peak_freq_hz <= 1600.0 or spectral_centroid_hz >= 900.0)
+        )
+        if has_elephant_acoustics:
+            combined_sc = round(min(0.88, max(brass_sc + animal_sc, top_score * 2.2, 0.42)), 4)
+            note = (
+                f"Harmonic horn-like blast (peak {peak_freq_hz:.1f} Hz, centroid {spectral_centroid_hz:.0f} Hz) "
+                f"with low musicality (Music={music_sc:.2f}) matches Asian Elephant trumpet acoustics rather than a musical brass instrument."
+            )
+            return ("Asian Elephant", "Elephas maximus", combined_sc, brass_lbl or "Trumpet", note)
+
+    # 2. Primate / Monkey vocalization signature when AudioSet outputs Animal + Squeak/Chatter/Screaming
+    if (
+        animal_sc >= 0.20
+        and primate_cue_sc >= 0.06
+        and _max_matching(("dog", "bark", "cat", "meow", "roar", "bird", "chicken", "rooster"))[0] < 0.25
+    ):
+        primate_conf = round(min(0.75, max(animal_sc, primate_cue_sc * 2.5, 0.36)), 4)
+        note = (
+            f"Primate-like tonal burst (peak {peak_freq_hz:.1f} Hz, centroid {spectral_centroid_hz:.0f} Hz) "
+            f"combining Animal ({animal_sc:.2f}) + {primate_lbl} ({primate_cue_sc:.2f})."
+        )
+        return ("Bonnet Macaque (Monkey)", "Macaca radiata", primate_conf, primate_lbl or "Animal", note)
+
+    # 3. Standard AudioSet taxon resolution (pick highest-scoring specific match, not arbitrary first match)
     best_specific: tuple[str, str | None, float, str, str | None] | None = None
-    top_score = float(events[0]["score"]) if events else 0.0
     for ev in events:
         lbl = str(ev["label"]).lower()
         sc = float(ev["score"])
         if lbl in _GENERIC_AUDIOSET_LABELS or sc < 0.12:
+            continue
+        # Never map musical 'Trumpet' to Elephant when strong Music is present
+        if "trumpet" in lbl and music_sc >= 0.35 and animal_sc < 0.15:
             continue
         for keywords, common_name, sci_name in _AUDIOSET_TAXON_MAP:
             if any(k in lbl for k in keywords):
@@ -140,10 +197,8 @@ def _resolve_audioset_taxon(
                         events=events,
                     )
                 effective_score = max(sc, top_score * 0.95) if sc >= 0.25 else sc
-                if best_specific is None or ("roaring cats" in lbl) or (effective_score > best_specific[2] + 0.15):
+                if best_specific is None or ("roaring cats" in lbl) or (effective_score > best_specific[2]):
                     best_specific = (common_name, sci_name, round(effective_score, 4), str(ev["label"]), bio_note)
-                    if "roaring cats" in lbl or sc >= 0.40:
-                        return best_specific
                 break
     if best_specific is not None:
         return best_specific
@@ -252,6 +307,10 @@ class BirdNETAdapter(BaseModelAdapter):
         self._panns_model: Any = None
         self._panns_labels: list[str] = []
         self._has_panns: bool = False
+        self._clap_model: Any = None
+        self._clap_processor: Any = None
+        self._clap_text_features: Any = None
+        self._has_clap: bool = False
         self._ast_model: Any = None
         self._ast_extractor: Any = None
         self._has_ast: bool = False
@@ -266,7 +325,7 @@ class BirdNETAdapter(BaseModelAdapter):
         labels_csv = panns_dir / "class_labels_indices.csv"
         if not labels_csv.exists():
             r = httpx.get(
-                "http://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",
+                "https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",
                 follow_redirects=True,
                 timeout=60.0,
             )
@@ -298,6 +357,7 @@ class BirdNETAdapter(BaseModelAdapter):
         if os.getenv("BTC_LIGHTWEIGHT_MODE", "").lower() in ("1", "true", "yes"):
             self._has_birdnet = False
             self._has_panns = False
+            self._has_clap = False
             self._has_ast = False
             self._last_error = "BTC_LIGHTWEIGHT_MODE enabled; using local spectral fallback"
             self._loaded = True
@@ -337,7 +397,10 @@ class BirdNETAdapter(BaseModelAdapter):
                 fmax=14000,
                 classes_num=527,
             )
-            checkpoint = torch.load(str(ckpt_path), map_location=self._device, weights_only=False)
+            try:
+                checkpoint = torch.load(str(ckpt_path), map_location=self._device, weights_only=True)
+            except Exception:
+                checkpoint = torch.load(str(ckpt_path), map_location=self._device, weights_only=False)
             model.load_state_dict(checkpoint["model"])
             self._panns_model = model.to(self._device).eval()
             self._has_panns = True
@@ -348,6 +411,52 @@ class BirdNETAdapter(BaseModelAdapter):
             self._has_panns = False
             if not self._has_birdnet:
                 self._last_error = f"PANNs CNN14 unavailable ({exc})"
+
+        # 2b. Zero-Shot LAION-CLAP Wildlife Bioacoustic Ensemble (covers monkeys, elephants, tigers,
+        #     leopards, peafowl, deer, and distinguishes elephant trumpets from musical brass trumpets)
+        try:
+            import hashlib
+            import torch  # type: ignore
+            from transformers import ClapModel, ClapProcessor  # type: ignore
+
+            self._device = "cuda" if torch.cuda.is_available() else "cpu"
+            clap_id = "laion/clap-htsat-unfused"
+            clap_proc = ClapProcessor.from_pretrained(clap_id)
+            clap_mod = ClapModel.from_pretrained(clap_id).to(self._device).eval()
+
+            sig = hashlib.sha256(
+                "|".join(f"{c.common_name}:{','.join(c.prompts)}" for c in AUDIO_WILDLIFE_BANK).encode("utf-8")
+            ).hexdigest()[:12]
+            cache_file = get_settings().model_cache_dir / f"clap_wildlife_text_{sig}.pt"
+            if cache_file.exists():
+                text_feats = torch.load(str(cache_file), map_location=self._device, weights_only=True)
+            else:
+                class_embs = []
+                with torch.no_grad():
+                    for cls in AUDIO_WILDLIFE_BANK:
+                        inp = clap_proc(text=list(cls.prompts), return_tensors="pt", padding=True)
+                        inp = {k: v.to(self._device) for k, v in inp.items()}
+                        t_out = clap_mod.get_text_features(**inp)
+                        t_emb = t_out if isinstance(t_out, torch.Tensor) else getattr(t_out, "text_embeds", getattr(t_out, "pooler_output", t_out[0]))
+                        t_emb = t_emb / (t_emb.norm(dim=-1, keepdim=True) + 1e-8)
+                        mean_e = t_emb.mean(dim=0)
+                        mean_e = mean_e / (mean_e.norm() + 1e-8)
+                        class_embs.append(mean_e)
+                    text_feats = torch.stack(class_embs, dim=0)
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(text_feats.cpu(), str(cache_file))
+
+            self._clap_processor = clap_proc
+            self._clap_model = clap_mod
+            self._clap_text_features = text_feats.to(self._device)
+            self._has_clap = True
+            logger.info("Loaded LAION-CLAP zero-shot wildlife audio model (%d taxa) on %s", len(AUDIO_WILDLIFE_BANK), self._device)
+        except Exception as exc:
+            self._clap_model = None
+            self._clap_processor = None
+            self._clap_text_features = None
+            self._has_clap = False
+            logger.info("LAION-CLAP zero-shot audio model unavailable (%s); PANNs CNN14 active.", exc)
 
         # 3. Optional Hugging Face AST (if not blocked by OS Rust DLL policy)
         if not self._has_panns:
@@ -380,10 +489,12 @@ class BirdNETAdapter(BaseModelAdapter):
             parts.append("birdnet-2.4")
         if self._has_panns:
             parts.append("panns-cnn14-2048d")
+        if self._has_clap:
+            parts.append("laion-clap-zeroshot")
         if self._has_ast:
             parts.append("ast-audioset-768d")
         ver = "+".join(parts) if parts else "0.1-spectral-fallback"
-        has_deep = self._has_birdnet or self._has_panns or self._has_ast
+        has_deep = self._has_birdnet or self._has_panns or self._has_clap or self._has_ast
         return ModelInfo(
             model_name="birdnet_analyzer",
             version=ver,
@@ -445,31 +556,48 @@ class BirdNETAdapter(BaseModelAdapter):
 
         best_window = (0.0, round(total_dur, 2))
 
-        # Multi-window batched GPU pass for recordings > 4.2s to catch brief calls & localize peak timestamps
+        # VAD-guided multi-window batched GPU pass for recordings > 4.2s across the full clip
         if wav_32k.size > int(target_sr * 4.2):
             win_len = int(target_sr * 3.5)
-            hop_len = int(target_sr * 2.0)
-            windows = []
-            win_bounds: list[tuple[float, float]] = []
+            hop_len = int(target_sr * 1.75)
+            candidate_windows: list[tuple[float, np.ndarray, tuple[float, float]]] = []
             for st in range(0, max(1, wav_32k.size - win_len + 1), hop_len):
                 seg = wav_32k[st : st + win_len]
                 if seg.size < win_len:
                     seg = np.pad(seg, (0, win_len - seg.size))
-                windows.append(seg)
-                win_bounds.append((round(st / float(target_sr), 2), round((st + win_len) / float(target_sr), 2)))
-                if len(windows) >= 6:
-                    break
+                rms_energy = float(np.sqrt(np.mean(seg ** 2)))
+                candidate_windows.append(
+                    (rms_energy, seg, (round(st / float(target_sr), 2), round((st + win_len) / float(target_sr), 2)))
+                )
+            # Select top-6 highest-energy vocalization windows (preserving chronological order)
+            if len(candidate_windows) > 6:
+                top_by_energy = sorted(candidate_windows, key=lambda x: x[0], reverse=True)[:6]
+                selected = sorted(top_by_energy, key=lambda x: x[2][0])
+            else:
+                selected = candidate_windows
+            windows = [s[1] for s in selected]
+            win_bounds = [s[2] for s in selected]
             if windows:
                 batch = torch.from_numpy(np.stack(windows, axis=0)).to(self._device)
                 with torch.no_grad():
                     w_out = self._panns_model(batch)
                     w_probs = w_out["clipwise_output"].float().cpu().numpy()
+                    w_embs = w_out["embedding"].float().cpu().numpy()
                 # Take elementwise max across windows blended with full clip so brief calls aren't diluted
                 max_w_probs = w_probs.max(axis=0)
                 probs = np.maximum(probs, max_w_probs * 0.96)
                 top_cls = int(np.argmax(probs))
                 best_win_idx = int(np.argmax(w_probs[:, top_cls]))
                 best_window = win_bounds[best_win_idx]
+                # Blend peak-window embedding with full-clip embedding for sharper OOD & HDBSCAN clustering
+                peak_emb = w_embs[best_win_idx]
+                p_norm = float(np.linalg.norm(peak_emb))
+                if p_norm > 0:
+                    peak_emb = peak_emb / p_norm
+                    blended_emb = 0.65 * peak_emb + 0.35 * emb
+                    b_norm = float(np.linalg.norm(blended_emb))
+                    if b_norm > 0:
+                        emb = (blended_emb / b_norm).astype(np.float32)
 
         top_idx = np.argsort(-probs)[:8]
         top_events = [
@@ -480,6 +608,58 @@ class BirdNETAdapter(BaseModelAdapter):
             for i in top_idx
         ]
         return top_events, emb, best_window
+
+    def _run_clap_inference(
+        self, samples: np.ndarray, sr: int
+    ) -> list[dict[str, Any]]:
+        """Run zero-shot LAION-CLAP audio-text wildlife classification on 48 kHz waveform."""
+        if not self._has_clap or self._clap_model is None or self._clap_processor is None or samples.size < 400 or sr <= 0:
+            return []
+        import torch  # type: ignore
+
+        target_sr = 48000
+        if sr != target_sr:
+            n_out = max(1024, int(round(samples.size * target_sr / float(sr))))
+            wav_48k = scipy_signal.resample(samples, n_out).astype(np.float32)
+        else:
+            wav_48k = samples.astype(np.float32)
+        wav_48k = wav_48k[: target_sr * 10]
+        inp = None
+        last_proc_err: Exception | None = None
+        for call in (
+            lambda: self._clap_processor.feature_extractor(wav_48k, sampling_rate=target_sr, return_tensors="pt"),
+            lambda: self._clap_processor(audio=wav_48k, sampling_rate=target_sr, return_tensors="pt"),
+            lambda: self._clap_processor(audios=wav_48k, sampling_rate=target_sr, return_tensors="pt"),
+        ):
+            try:
+                inp = call()
+                break
+            except Exception as p_exc:
+                last_proc_err = p_exc
+        if inp is None:
+            raise RuntimeError(f"CLAP audio processor failed: {last_proc_err}")
+        inp = {k: v.to(self._device) for k, v in inp.items()}
+        with torch.no_grad():
+            a_out = self._clap_model.get_audio_features(**inp)
+            a_emb = a_out if isinstance(a_out, torch.Tensor) else getattr(a_out, "audio_embeds", getattr(a_out, "pooler_output", a_out[0]))
+            a_emb = a_emb / (a_emb.norm(dim=-1, keepdim=True) + 1e-8)
+            sims = (a_emb @ self._clap_text_features.T).squeeze(0).float().cpu().numpy()
+        # Calibrated softmax over CLAP cosine similarities (trained logit scale ~28)
+        logits = (sims - float(np.max(sims))) * 28.0
+        exp_l = np.exp(logits)
+        probs = exp_l / (float(np.sum(exp_l)) + 1e-12)
+        top_idx = np.argsort(-probs)[:5]
+        return [
+            {
+                "common_name": AUDIO_WILDLIFE_BANK[int(i)].common_name,
+                "scientific_name": AUDIO_WILDLIFE_BANK[int(i)].scientific_name,
+                "taxon_group": AUDIO_WILDLIFE_BANK[int(i)].taxon_group,
+                "is_non_wildlife": AUDIO_WILDLIFE_BANK[int(i)].is_non_wildlife,
+                "probability": round(float(probs[int(i)]), 4),
+                "cosine_similarity": round(float(sims[int(i)]), 4),
+            }
+            for i in top_idx
+        ]
 
     def _run_ast_inference(self, samples: np.ndarray, sr: int) -> tuple[list[dict[str, Any]], np.ndarray | None]:
         """Run AST on resampled 16 kHz copy (without modifying original file or ultrasonic metadata)."""
@@ -679,7 +859,167 @@ class BirdNETAdapter(BaseModelAdapter):
         except Exception:
             pass
 
-        # 3. If BirdNET had no detections, resolve specific wildlife taxon from PANNs/AST events + spectral acoustics
+        # 2c. Cross-verify low-confidence BirdNET detections against PANNs environmental noise scores
+        if predictions and ast_events:
+            panns_noise_max = max(
+                (float(e["score"]) for e in ast_events if any(k in str(e["label"]).lower() for k in _ENV_NOISE_KEYWORDS)),
+                default=0.0,
+            )
+            panns_wild_max = max(
+                (float(e["score"]) for e in ast_events if any(k in str(e["label"]).lower() for k in _WILDLIFE_KEYWORDS)),
+                default=0.0,
+            )
+            if panns_noise_max >= 0.65 and panns_wild_max < 0.15:
+                for p in predictions:
+                    if p.confidence_score < 0.50:
+                        p.requires_human_review = True
+                        p.explanation["cross_model_noise_warning"] = (
+                            f"PANNs detected high ambient noise ({panns_noise_max:.2f}) with low wildlife score ({panns_wild_max:.2f}); "
+                            "flagged low-confidence BirdNET detection for human verification."
+                        )
+
+        # 2d. Zero-shot LAION-CLAP multi-species wildlife audio scoring (full clip + sliding 3.5s
+        #     windows so >3 distinct species in a single recording are separated with exact timestamps)
+        clap_top: list[dict[str, Any]] = []
+        clap_err_msg: str | None = None
+        if self._has_clap and samples.size >= 400:
+            try:
+                clap_top = self._run_clap_inference(samples, sr)
+                features["clap_top_candidates"] = clap_top
+            except Exception as exc:
+                clap_err_msg = str(exc)
+                logger.warning("CLAP runtime error: %s", exc)
+                errors.append(f"CLAP runtime error: {exc}")
+
+        if not predictions and clap_top:
+            # Build per-window multi-species detections if recording is > 4.2s
+            window_hits: dict[str, tuple[dict[str, Any], float, float]] = {}
+            if duration > 4.2 and sr > 0:
+                win_s = 3.5
+                hop_s = 2.5
+                win_n = int(sr * win_s)
+                hop_n = int(sr * hop_s)
+                max_wins = 6
+                for wi, st_n in enumerate(range(0, max(1, samples.size - win_n + 1), hop_n)):
+                    if wi >= max_wins:
+                        break
+                    seg = samples[st_n : st_n + win_n]
+                    if seg.size < 400 or float(np.sqrt(np.mean(seg**2))) < 1e-4:
+                        continue
+                    try:
+                        w_top = self._run_clap_inference(seg, sr)
+                        if w_top:
+                            wc = w_top[0]
+                            if not wc["is_non_wildlife"] and wc["probability"] >= 0.24 and wc["cosine_similarity"] >= 0.16:
+                                sp_name = str(wc["common_name"])
+                                s_sec = round(st_n / float(sr), 2)
+                                e_sec = round(min(duration, (st_n + win_n) / float(sr)), 2)
+                                prev_hit = window_hits.get(sp_name)
+                                if prev_hit is None or wc["probability"] > prev_hit[0]["probability"]:
+                                    window_hits[sp_name] = (wc, s_sec, e_sec)
+                    except Exception:
+                        continue
+
+            # Emit all distinct multi-species window detections sorted by confidence
+            if window_hits:
+                sorted_hits = sorted(window_hits.values(), key=lambda x: x[0]["probability"], reverse=True)[:6]
+                for wc, s_sec, e_sec in sorted_hits:
+                    c_prob = float(wc["probability"])
+                    c_sim = float(wc["cosine_similarity"])
+                    predictions.append(
+                        CandidatePrediction(
+                            decision_category="known_species",
+                            candidate_species=wc["common_name"],
+                            scientific_name=wc["scientific_name"],
+                            confidence_score=round(c_prob, 4),
+                            novelty_score=round(max(0.05, 1.0 - c_prob), 4),
+                            quality_score=round(min(1.0, max(0.25, snr_db / 20.0)), 4),
+                            start_time_sec=s_sec,
+                            end_time_sec=e_sec,
+                            requires_human_review=c_prob < 0.55,
+                            explanation={
+                                "summary": (
+                                    f"Identified as {wc['common_name']} ({c_prob * 100:.0f}% confidence, cosine {c_sim:.2f}) "
+                                    f"in temporal window {s_sec}s–{e_sec}s via LAION-CLAP multi-species separation."
+                                ),
+                                "clap_top_candidates": clap_top,
+                                "ast_top_events": ast_events[:5],
+                                "peak_frequency_hz": round(peak_freq, 2),
+                                "spectral_centroid_hz": round(centroid, 2),
+                                "snr_estimate_db": round(snr_db, 2),
+                                "maad_indices": maad_idx,
+                                "diagnostic_report": {
+                                    "multi_species_separated_count": len(sorted_hits),
+                                    "window_sec": [s_sec, e_sec],
+                                    "candidates_eliminated": [
+                                        f"{c['common_name']} ({c['probability'] * 100:.1f}%, cos {c['cosine_similarity']:.3f})"
+                                        for c in clap_top[1:5]
+                                    ],
+                                },
+                            },
+                        )
+                    )
+            else:
+                top_c = clap_top[0]
+                c_prob = float(top_c["probability"])
+                c_sim = float(top_c["cosine_similarity"])
+                if top_c["is_non_wildlife"] and c_prob >= 0.32 and c_sim >= 0.16:
+                    predictions.append(
+                        CandidatePrediction(
+                            decision_category="environmental_noise",
+                            candidate_species=None,
+                            scientific_name=None,
+                            confidence_score=round(c_prob, 4),
+                            novelty_score=round(min(0.35, 1.0 - c_prob), 4),
+                            quality_score=round(min(1.0, max(0.25, snr_db / 20.0)), 4),
+                            start_time_sec=peak_window[0],
+                            end_time_sec=peak_window[1],
+                            requires_human_review=False,
+                            explanation={
+                                "summary": f"Detected non-wildlife sound: {top_c['common_name']} ({c_prob * 100:.0f}% via LAION-CLAP zero-shot audio).",
+                                "clap_top_candidates": clap_top,
+                                "ast_top_events": ast_events[:5],
+                                "peak_frequency_hz": round(peak_freq, 2),
+                                "spectral_centroid_hz": round(centroid, 2),
+                                "snr_estimate_db": round(snr_db, 2),
+                                "maad_indices": maad_idx,
+                            },
+                        )
+                    )
+                elif not top_c["is_non_wildlife"] and c_prob >= 0.22 and c_sim >= 0.16:
+                    predictions.append(
+                        CandidatePrediction(
+                            decision_category="known_species",
+                            candidate_species=top_c["common_name"],
+                            scientific_name=top_c["scientific_name"],
+                            confidence_score=round(c_prob, 4),
+                            novelty_score=round(max(0.05, 1.0 - c_prob), 4),
+                            quality_score=round(min(1.0, max(0.25, snr_db / 20.0)), 4),
+                            start_time_sec=peak_window[0],
+                            end_time_sec=peak_window[1],
+                            requires_human_review=c_prob < 0.55,
+                            explanation={
+                                "summary": (
+                                    f"Identified as {top_c['common_name']} ({c_prob * 100:.0f}% confidence, cosine {c_sim:.2f}) "
+                                    f"via LAION-CLAP zero-shot bioacoustic ensemble from window {peak_window[0]}s–{peak_window[1]}s."
+                                ),
+                                "clap_top_candidates": clap_top,
+                                "ast_top_events": ast_events[:5],
+                                "peak_frequency_hz": round(peak_freq, 2),
+                                "spectral_centroid_hz": round(centroid, 2),
+                                "snr_estimate_db": round(snr_db, 2),
+                                "maad_indices": maad_idx,
+                                "diagnostic_report": {
+                                    "candidates_eliminated": [
+                                        f"{c['common_name']} ({c['probability'] * 100:.1f}%, cos {c['cosine_similarity']:.3f})"
+                                        for c in clap_top[1:5]
+                                    ],
+                                },
+                            },
+                        )
+                    )
+
+        # 3. If BirdNET & CLAP had no detections, resolve specific wildlife taxon from PANNs/AST events + spectral acoustics
         if not predictions and ast_events:
             top_ev = ast_events[0]
             lbl_low = top_ev["label"].lower()
@@ -750,6 +1090,8 @@ class BirdNETAdapter(BaseModelAdapter):
                         "snr_estimate_db": round(snr_db, 2),
                         "peak_window_sec": list(peak_window),
                         "ast_top_events": ast_events[:5],
+                        "clap_top_candidates": clap_top,
+                        "clap_error": clap_err_msg,
                         "maad_indices": maad_idx,
                         "native_birdnet_loaded": self._has_birdnet,
                         "panns_cnn14_loaded": self._has_panns,

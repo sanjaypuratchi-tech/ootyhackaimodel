@@ -142,8 +142,59 @@ def run_visual_forensic_analysis(
         "anatomical_patches": anatomical_patches,
     }
 
+    # --- C2. Coat Pattern, Markings & Individual Re-ID Signature (stripes, spots, scars/anomalies) ---
+    sx1, sy1, sx2, sy2 = int(bx1 * w), int(by1 * h), max(int(bx1 * w) + 4, int(bx2 * w)), max(int(by1 * h) + 4, int(by2 * h))
+    subj_gray = gray[sy1:sy2, sx1:sx2]
+    subj_sobelx = sobelx[sy1:sy2, sx1:sx2]
+    subj_sobely = sobely[sy1:sy2, sx1:sx2]
+    angles = np.arctan2(subj_sobely, subj_sobelx)
+    mag_sub = np.sqrt(subj_sobelx**2 + subj_sobely**2)
+    orient_hist, _ = np.histogram(angles, bins=8, range=(-np.pi, np.pi), weights=mag_sub)
+    orient_probs = orient_hist / (float(orient_hist.sum()) + 1e-8)
+    orient_entropy = float(-np.sum(orient_probs * np.log(orient_probs + 1e-12)) / np.log(8.0))
+    # Distinct high-contrast local anomalies (potential natural coat markings, spots, or surface scars for re-ID)
+    local_mean = cv2.GaussianBlur(subj_gray.astype(np.float32), (11, 11), 3.0)
+    local_diff = np.abs(subj_gray.astype(np.float32) - local_mean)
+    thresh_val = float(local_diff.mean() + 2.4 * local_diff.std())
+    marking_mask = (local_diff > max(18.0, thresh_val)).astype(np.uint8) * 255
+    mark_contours, _ = cv2.findContours(marking_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    distinctive_marks = [
+        {
+            "bbox_norm": [
+                round((sx1 + cv2.boundingRect(c)[0]) / float(w), 3),
+                round((sy1 + cv2.boundingRect(c)[1]) / float(h), 3),
+                round((sx1 + cv2.boundingRect(c)[0] + cv2.boundingRect(c)[2]) / float(w), 3),
+                round((sy1 + cv2.boundingRect(c)[1] + cv2.boundingRect(c)[3]) / float(h), 3),
+            ],
+            "area_px": round(float(cv2.contourArea(c)), 1),
+        }
+        for c in sorted(mark_contours, key=cv2.contourArea, reverse=True)[:8]
+        if cv2.contourArea(c) >= 12.0
+    ]
+    pattern_style = (
+        "directional_stripes_or_bands"
+        if orient_entropy < 0.72 and float(np.mean(np.abs(gabor_resp))) > 0.025
+        else ("spotted_or_rosette_texture" if float(lbp.std()) > 55.0 else "uniform_or_diffuse_coat")
+    )
+    coat_and_marking_signature = {
+        "pattern_classification": pattern_style,
+        "orientation_entropy": round(orient_entropy, 4),
+        "gabor_pattern_strength": round(float(np.mean(np.abs(gabor_resp))), 5),
+        "distinctive_marking_candidates": distinctive_marks,
+        "marking_count": len(distinctive_marks),
+        "reid_note": (
+            "Distinctive coat patterns and localized high-contrast surface markings are extracted as geometric "
+            "re-identification cues across camera traps (not a clinical injury diagnosis)."
+        ),
+    }
+
     # --- D. Skull / Anatomical Structure & Body-Condition Guardrails (PART D.5.4 & PART E) ---
     is_osteology = input_modality_hint in ("skull_reference", "ct_radiograph", "dental_morphology")
+    body_type_profile = (
+        "elongated_quadruped_or_reptile"
+        if (bw / bh) > 1.45
+        else ("tall_or_upright_silhouette" if (bw / bh) < 0.72 else "compact_or_frontal_silhouette")
+    )
     anatomical_assessment = {
         "skull_comparison_available": is_osteology,
         "skull_comparison_note": (
@@ -153,6 +204,7 @@ def run_visual_forensic_analysis(
         ),
         "external_proportions": {
             "subject_aspect_ratio": round(bw / bh, 3),
+            "body_silhouette_type": body_type_profile,
             "calibrated_body_length_cm": None,
             "scale_calibration_note": "Physical length estimation requires calibrated camera distance/scale reference.",
         },
@@ -173,5 +225,6 @@ def run_visual_forensic_analysis(
         "color_representations": color_reps,
         "frequency_and_texture_representations": freq_texture_reps,
         "shape_and_patch_representations": shape_reps,
+        "coat_and_marking_signature": coat_and_marking_signature,
         "anatomical_and_condition_module": anatomical_assessment,
     }

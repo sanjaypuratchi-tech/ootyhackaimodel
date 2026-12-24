@@ -1,5 +1,14 @@
 let currentOffline = false;
 
+function escapeHtml(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, options);
   const data = await res.json().catch(() => ({}));
@@ -117,6 +126,37 @@ function snapCameraPhoto() {
   }, "image/jpeg", 0.92);
 }
 
+function _encodeWavBlob(audioBuffer) {
+  const numCh = 1;
+  const sr = audioBuffer.sampleRate || 32000;
+  const chData = audioBuffer.getChannelData(0);
+  const bytesPerSample = 2;
+  const dataLen = chData.length * bytesPerSample;
+  const buf = new ArrayBuffer(44 + dataLen);
+  const view = new DataView(buf);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataLen, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numCh, true);
+  view.setUint32(24, sr, true);
+  view.setUint32(28, sr * numCh * bytesPerSample, true);
+  view.setUint16(32, numCh * bytesPerSample, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataLen, true);
+  let offset = 44;
+  for (let i = 0; i < chData.length; i++) {
+    const s = Math.max(-1, Math.min(1, chData[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
 async function toggleLiveMic() {
   const btn = document.getElementById("mic-record-btn");
   const status = document.getElementById("capture-status");
@@ -136,10 +176,19 @@ async function toggleLiveMic() {
     mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) micChunks.push(e.data); };
     mediaRecorder.onstop = async () => {
       stream.getTracks().forEach((t) => t.stop());
-      const blob = new Blob(micChunks, { type: "audio/webm" });
-      status.textContent = "Recorded live clip (single-mic — spatial array localisation disabled). Analyzing...";
-      const file = new File([blob], `live_mic_${Date.now()}.webm`, { type: "audio/webm" });
-      await runFileIdentification(file, "audio");
+      const rawBlob = new Blob(micChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      status.textContent = "Encoding 16-bit WAV clip (single-mic) and analysing...";
+      try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await ctx.decodeAudioData(await rawBlob.arrayBuffer());
+        const wavBlob = _encodeWavBlob(decoded);
+        await ctx.close();
+        const file = new File([wavBlob], `live_mic_${Date.now()}.wav`, { type: "audio/wav" });
+        await runFileIdentification(file, "audio");
+      } catch (_encErr) {
+        const file = new File([rawBlob], `live_mic_${Date.now()}.wav`, { type: "audio/wav" });
+        await runFileIdentification(file, "audio");
+      }
     };
     mediaRecorder.start();
     btn.textContent = "Stop Recording";
@@ -426,46 +475,53 @@ function renderImageDeepLauncher(obsId) {
 async function loadImageDeepPanel(obsId) {
   const panel = document.getElementById("deep-analysis-panel");
   if (!panel) return;
-  panel.innerHTML = `<div class="deep-panel"><p class="muted mono" style="margin:0;">Computing 25 visual representations &amp; anatomical patch diagnostics...</p></div>`;
+  panel.innerHTML = `<div class="deep-panel"><p class="muted mono" style="margin:0;">Computing 25 visual representations, coat markings &amp; anatomical patch diagnostics...</p></div>`;
   try {
-    const data = await api(`/api/observations/${obsId}/visual-forensics`);
-    const insp = data.image_inspection || {};
-    const reps = data.representations_computed || [];
-    const patches = data.anatomical_patches || [];
-    const cond = data.body_condition_guardrail || {};
+    const data = await api(`/api/observations/${encodeURIComponent(obsId)}/visual-forensics`);
+    const dims = data.source_dimensions || {};
+    const color = data.color_representations || {};
+    const freq = data.frequency_and_texture_representations || {};
+    const shape = data.shape_and_patch_representations || {};
+    const patches = shape.anatomical_patches || [];
+    const coat = data.coat_and_marking_signature || {};
+    const anat = data.anatomical_and_condition_module || {};
+    const extProps = anat.external_proportions || {};
+    const cond = anat.body_condition_and_health || {};
 
     panel.innerHTML = `
       <div class="deep-panel">
         <div class="row" style="margin-top:0;justify-content:space-between;">
-          <h4 style="margin:0;">Deep Visual Forensics (${data.representations_count || reps.length} Representations)</h4>
-          <span class="pill ok">${insp.width || "?"}×${insp.height || "?"}px · ${insp.lighting_assessment || "analyzed"}</span>
+          <h4 style="margin:0;">Visual &amp; Morphology Forensics (${escapeHtml(data.representations_generated || 25)} Maps)</h4>
+          <span class="pill ok">${escapeHtml(dims.width || "?")}×${escapeHtml(dims.height || "?")}px · ${escapeHtml((coat.pattern_classification || "analyzed").replace(/_/g, " "))}</span>
         </div>
         <div class="stats-row" style="margin:10px 0 12px;">
-          <div class="stat-box"><div class="stat-label">Sharpness</div><div class="stat-val" style="font-size:1.05rem;">${insp.sharpness_laplacian_var ?? "—"}</div></div>
-          <div class="stat-box"><div class="stat-label">Blur Score</div><div class="stat-val" style="font-size:1.05rem;">${insp.blur_score ?? "—"}</div></div>
-          <div class="stat-box"><div class="stat-label">Exposure</div><div class="stat-val" style="font-size:1.05rem;">${insp.exposure_mean_luma ?? "—"}</div></div>
-          <div class="stat-box"><div class="stat-label">Contrast</div><div class="stat-val" style="font-size:1.05rem;">${insp.contrast_std ?? "—"}</div></div>
+          <div class="stat-box"><div class="stat-label">Sharpness</div><div class="stat-val" style="font-size:1.05rem;">${escapeHtml(freq.laplacian_sharpness_var ?? "—")}</div></div>
+          <div class="stat-box"><div class="stat-label">Exposure</div><div class="stat-val" style="font-size:1.05rem;">${escapeHtml(color.value_exposure_mean ?? "—")}</div></div>
+          <div class="stat-box"><div class="stat-label">Contrast</div><div class="stat-val" style="font-size:1.05rem;">${escapeHtml(color.grayscale_contrast_std ?? "—")}</div></div>
+          <div class="stat-box"><div class="stat-label">Re-ID Marks</div><div class="stat-val" style="font-size:1.05rem;">${escapeHtml(coat.marking_count ?? 0)}</div></div>
         </div>
         <div style="margin-bottom:10px;">
-          <strong class="mono" style="font-size:0.72rem;color:var(--muted);">ANATOMICAL PATCH CLARITY</strong>
+          <strong class="mono" style="font-size:0.72rem;color:var(--muted);">ANATOMICAL PATCH CLARITY &amp; MORPHOLOGY</strong>
           <table>
-            <thead><tr><th>Region</th><th>Clarity / Sharpness</th><th>Texture Energy</th><th>Status</th></tr></thead>
+            <thead><tr><th>Region</th><th>Sharpness</th><th>Edge Density</th><th>Status</th></tr></thead>
             <tbody>${patches.slice(0, 8).map((pt) => `<tr>
-              <td class="mono">${pt.region_name || pt.patch_id}</td>
-              <td class="mono">${pt.sharpness ?? pt.clarity_score ?? "—"}</td>
-              <td class="mono">${pt.texture_energy ?? pt.edge_density ?? "—"}</td>
-              <td><span class="pill ${pt.usable === false ? "warn" : "ok"}">${pt.usable === false ? "Weak / Occluded" : "Usable Evidence"}</span></td>
+              <td class="mono">${escapeHtml((pt.region_name || "").replace(/_/g, " "))}</td>
+              <td class="mono">${escapeHtml(pt.local_sharpness ?? "—")}</td>
+              <td class="mono">${escapeHtml(pt.edge_density ?? "—")}</td>
+              <td><span class="pill ${pt.quality_status === "clear" ? "ok" : "warn"}">${pt.quality_status === "clear" ? "Clear Evidence" : "Low Clarity"}</span></td>
             </tr>`).join("")}</tbody>
           </table>
         </div>
-        <div class="muted mono" style="font-size:0.72rem;margin:0;">
-          Representations: ${reps.slice(0, 12).join(", ")}${reps.length > 12 ? ` (+${reps.length - 12} more)` : ""}<br/>
-          Guardrail: ${cond.note || "Exterior photograph — internal skull/health diagnosis not fabricated."}
+        <div class="muted" style="font-size:0.82rem;margin:0;line-height:1.5;">
+          <strong>Body Profile:</strong> ${escapeHtml((extProps.body_silhouette_type || "n/a").replace(/_/g, " "))} (aspect ratio ${escapeHtml(extProps.subject_aspect_ratio ?? "—")}) ·
+          <strong>Coat Pattern:</strong> ${escapeHtml((coat.pattern_classification || "n/a").replace(/_/g, " "))} ·
+          <strong>Osteology / Skull:</strong> ${escapeHtml(anat.skull_comparison_note || "")}<br/>
+          <strong>Clinical Guardrail:</strong> ${escapeHtml(cond.clinical_disclaimer || "Exterior photograph — internal health/injury not fabricated.")}
         </div>
       </div>
     `;
   } catch (err) {
-    panel.innerHTML = `<div class="deep-panel"><p style="color:var(--coral);margin:0;">Visual forensics failed: ${err.message}</p></div>`;
+    panel.innerHTML = `<div class="deep-panel"><p style="color:var(--coral);margin:0;">Visual forensics failed: ${escapeHtml(err.message)}</p></div>`;
   }
 }
 
@@ -526,7 +582,40 @@ async function loadGhostPopulation() {
       </tr>`).join("")}</tbody>
     </table>`;
   } catch (err) {
-    regEl.innerHTML = `<p class="muted">Ghost Population reports not loaded yet: ${err.message}</p>`;
+    const noteEl = document.getElementById("ghost-regional-note");
+    if (noteEl) noteEl.textContent = "Click 'Run Pipeline Now' above to generate live HMM occupancy & MILP verification reports.";
+    const budgetEl = document.getElementById("ghost-budget-pill");
+    if (budgetEl) budgetEl.textContent = "Budget: not run yet";
+    regEl.innerHTML = `<p class="muted">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function runGhostPopulationPipeline() {
+  const noteEl = document.getElementById("ghost-regional-note");
+  if (noteEl) noteEl.textContent = "Running offline Ghost Population HMM + 5-fold CAL CV + 30-unit MILP optimiser...";
+  try {
+    await api("/api/ghost/run", { method: "POST" });
+    await loadGhostPopulation();
+  } catch (err) {
+    if (noteEl) noteEl.textContent = `Pipeline run failed: ${err.message}`;
+  }
+}
+
+async function uploadGhostZip() {
+  const input = document.getElementById("ghost-zip-file");
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const noteEl = document.getElementById("ghost-regional-note");
+  if (noteEl) noteEl.textContent = `Extracting ${file.name} and running offline Ghost Population HMM + MILP...`;
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    await api("/api/ghost/upload-zip", { method: "POST", body: fd });
+    await loadGhostPopulation();
+  } catch (err) {
+    if (noteEl) noteEl.textContent = `ZIP upload failed: ${err.message}`;
+  } finally {
+    input.value = "";
   }
 }
 
@@ -538,12 +627,16 @@ async function loadEvaluatorReport() {
 }
 
 function renderHumanResult(file, res) {
+  window._lastIdentifyResult = res;
+  renderSaveChoiceBar(res.observation_id);
   const summaryEl = document.getElementById("human-summary");
   const bioEl = document.getElementById("biogeography-panel");
   const captionEl = document.getElementById("preview-caption");
+  const saveBar = document.getElementById("save-choice-bar");
   const allPreds = res.predictions || [];
   const p = allPreds[0] || {};
   const exp = p.explanation || {};
+  const diag = exp.diagnostic_report || {};
   const confPct = Math.round((p.confidence_score || 0) * 100);
   const novPct = p.novelty_score != null ? Math.round(p.novelty_score * 100) : null;
   const qualPct = p.quality_score != null ? Math.round(p.quality_score * 100) : null;
@@ -566,11 +659,18 @@ function renderHumanResult(file, res) {
   const uniqueDetected = allPreds.filter((x) => x.candidate_species);
   const multiHtml =
     uniqueDetected.length > 1
-      ? `<div style="margin:8px 0;padding:8px 10px;border-radius:6px;background:rgba(163,217,177,0.08);border:1px solid var(--border);font-size:0.84rem;">
-           <strong class="mono" style="font-size:0.72rem;color:var(--green);">MULTIPLE ANIMALS DETECTED (${uniqueDetected.length}):</strong><br/>
-           ${uniqueDetected.map((x, idx) => `${idx + 1}. <strong>${x.candidate_species}</strong> <em>(${x.scientific_name || ""})</em> — ${Math.round((x.confidence_score || 0) * 100)}%`).join("<br/>")}
+      ? `<div style="margin:8px 0;padding:10px 12px;border-radius:8px;background:var(--green-soft);border:1px solid var(--border);font-size:0.86rem;">
+           <strong class="mono" style="font-size:0.74rem;color:var(--green);">MULTIPLE SPECIES DETECTED (${uniqueDetected.length}):</strong><br/>
+           ${uniqueDetected.map((x, idx) => `${idx + 1}. <strong>${escapeHtml(x.candidate_species)}</strong> <em>(${escapeHtml(x.scientific_name || "")})</em> — ${Math.round((x.confidence_score || 0) * 100)}%${x.start_time_sec != null ? ` [${x.start_time_sec}s–${x.end_time_sec}s]` : ""}`).join("<br/>")}
          </div>`
       : "";
+
+  const diagHtml = (diag.why_unidentified_or_flagged || (diag.candidates_eliminated && diag.candidates_eliminated.length))
+    ? `<div style="margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--bg-panel);border:1px solid var(--border);font-size:0.82rem;">
+         ${diag.why_unidentified_or_flagged ? `<div style="color:var(--amber);margin-bottom:4px;"><strong>Diagnostic Reason:</strong> ${escapeHtml(diag.why_unidentified_or_flagged)}</div>` : ""}
+         ${diag.candidates_eliminated && diag.candidates_eliminated.length ? `<div class="muted" style="margin:0;"><strong>Eliminated Candidates:</strong> ${escapeHtml(diag.candidates_eliminated.join(" · "))}</div>` : ""}
+       </div>`
+    : "";
 
   const headline = p.candidate_species || (p.decision_category === "environmental_noise" ? "Environmental Background / Noise" : "UNIDENTIFIED — ADDITIONAL EVIDENCE REQUIRED");
   const top5 = exp.top_5_candidates || [];
@@ -580,12 +680,13 @@ function renderHumanResult(file, res) {
       ${statusPill}
       ${blurPill}
       ${passesPill}
-      <span class="pill">${res.modality.toUpperCase()} · ${device.toUpperCase()}</span>
+      <span class="pill">${escapeHtml(res.modality.toUpperCase())} · ${escapeHtml(device.toUpperCase())}</span>
     </div>
-    <div class="species-name">${headline}</div>
-    ${p.scientific_name ? `<div class="sci-name">${p.scientific_name}</div>` : ""}
+    <div class="species-name">${escapeHtml(headline)}</div>
+    ${p.scientific_name ? `<div class="sci-name">${escapeHtml(p.scientific_name)}</div>` : ""}
     ${multiHtml}
-    <p style="margin:6px 0 10px;font-size:0.92rem;">${exp.summary || ""}</p>
+    <p style="margin:6px 0 10px;font-size:0.92rem;">${escapeHtml(exp.summary || "")}</p>
+    ${diagHtml}
 
     <div class="meter-grid">
       <div>
@@ -688,7 +789,7 @@ async function lookupSpeciesRange() {
     const bio = await api(url);
     out.innerHTML = buildBiogeographyHTML(bio);
   } catch (err) {
-    out.innerHTML = `<p class="muted">${err.message}</p>`;
+    out.innerHTML = `<p class="muted">${escapeHtml(err.message)}</p>`;
   }
 }
 
@@ -717,10 +818,10 @@ async function loadDashboard() {
     <tbody>${obs.map((o) => {
       const p = o.predictions[0] || {};
       return `<tr>
-        <td class="mono">${o.id.slice(0, 8)}</td>
-        <td class="mono">${o.modality}</td>
-        <td>${o.original_source_file || o.data_source}</td>
-        <td>${p.candidate_species || (p.decision_category || "pending").replace(/_/g, " ")}</td>
+        <td class="mono">${escapeHtml(o.id.slice(0, 8))}</td>
+        <td class="mono">${escapeHtml(o.modality)}</td>
+        <td>${escapeHtml(o.original_source_file || o.data_source)}</td>
+        <td>${escapeHtml(p.candidate_species || (p.decision_category || "pending").replace(/_/g, " "))}</td>
         <td>${p.requires_human_review ? '<span class="pill warn">Review</span>' : '<span class="pill ok">Done</span>'}</td>
       </tr>`;
     }).join("")}</tbody>
@@ -797,10 +898,10 @@ async function loadResearchCases() {
   el.innerHTML = `<table>
     <thead><tr><th>Case</th><th>Status</th><th>Novelty</th><th>Cluster</th></tr></thead>
     <tbody>${data.cases.map((c) => `<tr>
-      <td><strong>${c.title}</strong><div class="muted" style="margin:2px 0 0;">${c.summary || ""}</div></td>
-      <td><span class="pill warn">${c.status}</span></td>
+      <td><strong>${escapeHtml(c.title)}</strong><div class="muted" style="margin:2px 0 0;">${escapeHtml(c.summary || "")}</div></td>
+      <td><span class="pill warn">${escapeHtml(c.status)}</span></td>
       <td class="mono">${c.unknown_observation ? (c.unknown_observation.novelty_score * 100).toFixed(0) + "%" : "—"}</td>
-      <td class="mono">${c.cluster_id ? c.cluster_id.slice(0, 8) : "Unclustered"}</td>
+      <td class="mono">${c.cluster_id ? escapeHtml(c.cluster_id.slice(0, 8)) : "Unclustered"}</td>
     </tr>`).join("")}</tbody>
   </table>`;
 }
@@ -847,7 +948,7 @@ async function loadSensors() {
   const devs = await api("/api/sensors/devices");
   document.getElementById("sensor-devices-list").innerHTML = devs.length
     ? `<table><thead><tr><th>Sensor ID</th><th>Type</th><th>Adapter</th><th>Sample Rate</th></tr></thead><tbody>${devs
-        .map((d) => `<tr><td class="mono">${d.sensor_id}</td><td>${d.sensor_type}</td><td class="mono">${d.adapter_name}</td><td class="mono">${d.sample_rate_hz || "—"}</td></tr>`)
+        .map((d) => `<tr><td class="mono">${escapeHtml(d.sensor_id)}</td><td>${escapeHtml(d.sensor_type)}</td><td class="mono">${escapeHtml(d.adapter_name)}</td><td class="mono">${escapeHtml(d.sample_rate_hz || "—")}</td></tr>`)
         .join("")}</tbody></table>`
     : `<p class="muted">No sensors registered yet.</p>`;
 }
@@ -880,7 +981,7 @@ async function importSensorCsv() {
 async function analyzeRisks() {
   const res = await api("/api/ecology/risks/analyze", { method: "POST" });
   document.getElementById("risk-events-list").innerHTML = res.events.length
-    ? res.events.map((e) => `<div class="bio-box outside"><strong>${e.event_type}</strong> (${e.severity})<div class="muted">${e.evidence_summary}</div></div>`).join("")
+    ? res.events.map((e) => `<div class="bio-box outside"><strong>${escapeHtml(e.event_type)}</strong> (${escapeHtml(e.severity)})<div class="muted">${escapeHtml(e.evidence_summary)}</div></div>`).join("")
     : `<p class="muted">No anomalous risk events detected from current sensor readings.</p>`;
 }
 
@@ -900,8 +1001,8 @@ async function loadSystem() {
     <thead><tr><th>Model</th><th>Device</th><th>Status</th></tr></thead>
     <tbody>${models.map((r) => {
       const m = r.model_info || {};
-      return `<tr><td><strong>${m.model_name}</strong><div class="muted" style="margin:0;font-size:0.78rem;">${m.version}</div></td>
-        <td class="mono">${(m.execution_device || "cpu").toUpperCase()}</td>
+      return `<tr><td><strong>${escapeHtml(m.model_name)}</strong><div class="muted" style="margin:0;font-size:0.78rem;">${escapeHtml(m.version)}</div></td>
+        <td class="mono">${escapeHtml((m.execution_device || "cpu").toUpperCase())}</td>
         <td><span class="pill ${m.is_fallback ? "warn" : "ok"}">${m.is_fallback ? "Fallback" : "Active"}</span></td></tr>`;
     }).join("")}</tbody></table>`;
 
@@ -911,7 +1012,7 @@ async function loadSystem() {
   const bkps = await api("/api/system/backups");
   document.getElementById("backups-list").innerHTML = bkps.length
     ? `<table><thead><tr><th>Archive</th><th>Size</th></tr></thead><tbody>${bkps
-        .map((b) => `<tr><td class="mono" style="font-size:0.75rem;">${b.backup_path.split(/[\\/]/).pop()}</td><td class="mono">${b.size_bytes} B</td></tr>`)
+        .map((b) => `<tr><td class="mono" style="font-size:0.75rem;">${escapeHtml(b.backup_path.split(/[\\/]/).pop())}</td><td class="mono">${escapeHtml(b.size_bytes)} B</td></tr>`)
         .join("")}</tbody></table>`
     : `<p class="muted">No backups created yet.</p>`;
 }
@@ -919,6 +1020,31 @@ async function loadSystem() {
 async function exportAdaptionDataset() {
   const data = await api("/api/system/adaption/export-dataset");
   document.getElementById("adaption-health").textContent = `Exported ${data.record_count} Research Centre case(s) in JSONL-ready format (kept local until upload approved).`;
+}
+
+async function submitAdaptionExperiment() {
+  const nameEl = document.getElementById("adaption-exp-name");
+  const approveEl = document.getElementById("adaption-approve");
+  const out = document.getElementById("adaption-exp-result");
+  const expName = (nameEl && nameEl.value.trim()) || `ooty_adaption_${Date.now()}`;
+  const approved = Boolean(approveEl && approveEl.checked);
+  out.style.display = "block";
+  out.textContent = "Submitting Adaption AI workflow...";
+  try {
+    const res = await api("/api/system/adaption/experiments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        experiment_name: expName,
+        task_type: "tabular_classification",
+        user_upload_approved: approved,
+        config: { source: "beyond_the_canopy_ui" },
+      }),
+    });
+    out.textContent = JSON.stringify(res, null, 2);
+  } catch (err) {
+    out.textContent = `Adaption AI error: ${err.message}`;
+  }
 }
 
 async function discoverDataset() {
@@ -959,6 +1085,95 @@ async function trainCustomDataset() {
   } catch (err) {
     out.textContent = `Training error: ${err.message}`;
   }
+}
+
+function renderSaveChoiceBar(obsId) {
+  const bar = document.getElementById("save-choice-bar");
+  if (!bar || !obsId) return;
+  bar.innerHTML = `
+    <div style="font-size:0.86rem;">
+      <strong>Save this sighting to your history?</strong>
+      <span class="muted" style="margin-left:6px;">Choose whether to keep or discard this comparison, or download the full report.</span>
+    </div>
+    <div class="row" style="margin:0;">
+      <button class="btn primary sm" onclick="keepCurrentSighting()">Yes, Keep Saved</button>
+      <button class="btn secondary sm" onclick="discardCurrentSighting('${escapeHtml(obsId)}')">No, Discard</button>
+      <button class="btn secondary sm" onclick="downloadCurrentReport('json')">Download JSON</button>
+      <button class="btn secondary sm" onclick="downloadCurrentReport('csv')">Download CSV</button>
+    </div>
+  `;
+}
+
+function keepCurrentSighting() {
+  const bar = document.getElementById("save-choice-bar");
+  if (bar) {
+    bar.innerHTML = `
+      <span class="pill ok">Saved to Field Sightings history</span>
+      <div class="row" style="margin:0;">
+        <button class="btn secondary sm" onclick="downloadCurrentReport('json')">Download JSON</button>
+        <button class="btn secondary sm" onclick="downloadCurrentReport('csv')">Download CSV</button>
+      </div>
+    `;
+  }
+}
+
+async function discardCurrentSighting(obsId) {
+  try {
+    await api(`/api/observations/${encodeURIComponent(obsId)}`, { method: "DELETE" });
+    const bar = document.getElementById("save-choice-bar");
+    if (bar) {
+      bar.innerHTML = `<span class="pill warn">Discarded — removed from Field Sightings history</span>`;
+    }
+    loadDashboard();
+  } catch (err) {
+    alert(`Could not discard sighting: ${err.message}`);
+  }
+}
+
+async function clearObservationHistory() {
+  if (!confirm("Clear all saved sightings and history from the local database?")) return;
+  try {
+    await api("/api/observations", { method: "DELETE" });
+    loadDashboard();
+  } catch (err) {
+    alert(`Failed to clear history: ${err.message}`);
+  }
+}
+
+function downloadCurrentReport(format) {
+  const res = window._lastIdentifyResult;
+  if (!res) return;
+  const obsId = (res.observation_id || "report").slice(0, 8);
+  let blob, filename;
+  if (format === "csv") {
+    const preds = res.predictions || [];
+    const header = "observation_id,modality,species,scientific_name,decision_category,confidence,novelty,quality,start_sec,end_sec\n";
+    const rows = preds.map((p) => [
+      res.observation_id || "",
+      res.modality || "",
+      `"${String(p.candidate_species || "").replace(/"/g, '""')}"`,
+      `"${String(p.scientific_name || "").replace(/"/g, '""')}"`,
+      p.decision_category || "",
+      p.confidence_score ?? "",
+      p.novelty_score ?? "",
+      p.quality_score ?? "",
+      p.start_time_sec ?? "",
+      p.end_time_sec ?? "",
+    ].join(",")).join("\n");
+    blob = new Blob([header + rows], { type: "text/csv;charset=utf-8;" });
+    filename = `beyond_the_canopy_${obsId}.csv`;
+  } else {
+    blob = new Blob([JSON.stringify(res, null, 2)], { type: "application/json" });
+    filename = `beyond_the_canopy_${obsId}.json`;
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 loadDashboard();

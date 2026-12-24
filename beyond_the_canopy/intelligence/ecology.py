@@ -17,11 +17,63 @@ from sqlalchemy.orm import Session
 from beyond_the_canopy.db.models import (
     EcologicalRiskEvent,
     Observation,
+    Prediction,
     SensorDevice,
     SensorReading,
     Species,
     UnknownObservation,
 )
+from beyond_the_canopy.models.species_bank import SPECIES_BANK
+
+
+def get_sensitive_species_sets(session: Session) -> tuple[set[str], set[str]]:
+    """Return lowercase sets of (scientific_names, common_names) for sensitive/endangered species."""
+    sci: set[str] = {
+        sp.scientific_name.lower()
+        for sp in SPECIES_BANK
+        if sp.is_sensitive and sp.scientific_name
+    }
+    common: set[str] = {
+        sp.common_name.lower()
+        for sp in SPECIES_BANK
+        if sp.is_sensitive and sp.common_name
+    }
+    for s in session.execute(select(Species).where(Species.is_sensitive.is_(True))).scalars().all():
+        if s.scientific_name:
+            sci.add(s.scientific_name.lower())
+        if s.common_name:
+            common.add(s.common_name.lower())
+    return sci, common
+
+
+def is_observation_sensitive(
+    obs: Observation,
+    preds: list[Prediction],
+    sensitive_sci: set[str],
+    sensitive_common: set[str],
+) -> bool:
+    """Check whether an observation or any of its predictions matches a sensitive species."""
+    if obs.scientific_name and obs.scientific_name.lower() in sensitive_sci:
+        return True
+    if obs.species_label and obs.species_label.lower() in sensitive_common:
+        return True
+    for p in preds:
+        if p.scientific_name and p.scientific_name.lower() in sensitive_sci:
+            return True
+        if p.candidate_species and p.candidate_species.lower() in sensitive_common:
+            return True
+    return False
+
+
+def strip_gps_from_exif(exif: dict[str, Any] | None) -> dict[str, Any]:
+    """Remove GPS tags from EXIF metadata when returning sensitive-species observations."""
+    if not exif:
+        return {}
+    return {
+        k: v
+        for k, v in exif.items()
+        if "gps" not in str(k).lower() and "lat" not in str(k).lower() and "lon" not in str(k).lower()
+    }
 
 
 def mask_sensitive_coordinates(
@@ -40,13 +92,13 @@ def mask_sensitive_coordinates(
 
 def build_ecological_map_data(session: Session, public_view: bool = True) -> dict[str, Any]:
     """Build interactive map payload with observations, unknown clusters, sensors, habitats, and risks."""
-    sensitive_species = {
-        s.scientific_name
-        for s in session.execute(select(Species).where(Species.is_sensitive.is_(True))).scalars().all()
-    }
+    sensitive_sci, sensitive_common = get_sensitive_species_sets(session)
     unknown_by_obs = {
         u.observation_id: u for u in session.execute(select(UnknownObservation)).scalars().all()
     }
+    preds_by_obs: dict[str, list[Prediction]] = {}
+    for p in session.execute(select(Prediction)).scalars().all():
+        preds_by_obs.setdefault(p.observation_id, []).append(p)
 
     observations = session.execute(select(Observation)).scalars().all()
     markers: list[dict[str, Any]] = []
@@ -57,7 +109,8 @@ def build_ecological_map_data(session: Session, public_view: bool = True) -> dic
             habitat_counts[obs.habitat] += 1
         if obs.latitude is None or obs.longitude is None:
             continue
-        is_sens = bool(obs.scientific_name and obs.scientific_name in sensitive_species)
+        obs_preds = preds_by_obs.get(obs.id, [])
+        is_sens = is_observation_sensitive(obs, obs_preds, sensitive_sci, sensitive_common)
         lat, lon, masked = mask_sensitive_coordinates(obs.latitude, obs.longitude, is_sens, public_view)
         unk = unknown_by_obs.get(obs.id)
         markers.append(

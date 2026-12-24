@@ -398,3 +398,29 @@ SPECIES_BANK: list[SpeciesReference] = [
     SpeciesReference("Rocks Soil or Water", "background_terrain", "background", ("terrain",), is_non_animal=True),
     SpeciesReference("Human or Vehicle", "background_anthropogenic", "background", ("anthropogenic",), is_non_animal=True),
 ]
+
+
+def _deduplicate_species_bank(entries: list[SpeciesReference]) -> list[SpeciesReference]:
+    """Ensure every scientific_name appears exactly once so softmax mass is never split across duplicates."""
+    by_sci: dict[str, SpeciesReference] = {}
+    order: list[str] = []
+    for sp in entries:
+        key = sp.scientific_name.strip().lower()
+        if key not in by_sci:
+            by_sci[key] = sp
+            order.append(key)
+        else:
+            prev = by_sci[key]
+            merged_habitats = tuple(dict.fromkeys((*prev.habitats, *sp.habitats)))
+            by_sci[key] = SpeciesReference(
+                common_name=prev.common_name,
+                scientific_name=prev.scientific_name,
+                taxon_group=prev.taxon_group,
+                habitats=merged_habitats,
+                is_sensitive=prev.is_sensitive or sp.is_sensitive,
+                is_non_animal=prev.is_non_animal or sp.is_non_animal,
+            )
+    return [by_sci[k] for k in order]
+
+
+SPECIES_BANK = _deduplicate_species_bank(SPECIES_BANK)

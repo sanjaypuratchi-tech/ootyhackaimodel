@@ -16,12 +16,12 @@ venv/
 *.key
 *.pem
 
-# Local Data, Databases, Backups & Model Weights
-data/
-storage/
-backups/
-models_cache/
-evaluation_output/
+# Local Data, Databases, Backups & Model Weights (root-anchored so package dirs like beyond_the_canopy/storage/ are tracked)
+/data/
+/storage/
+/backups/
+/models_cache/
+/evaluation_output/
 *.pt
 *.pth
 *.onnx

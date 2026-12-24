@@ -52,12 +52,19 @@ def create_app() -> FastAPI:
         description="Autonomous Multimodal Biodiversity Intelligence, Recognition and Discovery Platform",
         lifespan=lifespan,
     )
+    allowed_origins = [
+        f"http://{settings.host}:{settings.port}",
+        f"http://127.0.0.1:{settings.port}",
+        f"http://localhost:{settings.port}",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    ]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=sorted(set(allowed_origins)),
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization", "Accept"],
     )
 
     app.include_router(observations_router)

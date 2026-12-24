@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 _SECRET_ENV_KEYS = ("ADAPTION_API_KEY", "EBIRD_API_KEY", "XENOCANTO_API_KEY")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE)
-_API_KEY_RE = re.compile(r"(api[_-]?key[\s=:\"']+)[A-Za-z0-9._\-]{6,}", re.IGNORECASE)
+_API_KEY_RE = re.compile(r"((?:api[_-]?key|x-ebirdapitoken)[\s=:\"']+)[A-Za-z0-9._\-]{6,}", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:

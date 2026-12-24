@@ -16,11 +16,17 @@ from beyond_the_canopy.db.models import (
     EmbeddingVector,
     Observation,
     ObservationCluster,
+    Prediction,
     ResearchCase,
     ReviewerAnnotation,
     UnknownObservation,
 )
 from beyond_the_canopy.db.vector_store import PersistentVectorStore
+from beyond_the_canopy.intelligence.ecology import (
+    get_sensitive_species_sets,
+    is_observation_sensitive,
+    mask_sensitive_coordinates,
+)
 from beyond_the_canopy.intelligence.unknown_detection import (
     CASE_LIFECYCLE,
     VALID_OUTCOMES,
@@ -52,10 +58,22 @@ def list_research_cases(status: str | None = None, session: Session = Depends(ge
         stmt = stmt.where(ResearchCase.status == status)
     cases = session.execute(stmt).scalars().all()
 
+    sensitive_sci, sensitive_common = get_sensitive_species_sets(session)
     items: list[dict[str, Any]] = []
     for c in cases:
         unk = session.get(UnknownObservation, c.unknown_observation_id) if c.unknown_observation_id else None
         obs = session.get(Observation, unk.observation_id) if unk else None
+        obs_preds = (
+            session.execute(select(Prediction).where(Prediction.observation_id == obs.id)).scalars().all()
+            if obs
+            else []
+        )
+        is_sens = is_observation_sensitive(obs, obs_preds, sensitive_sci, sensitive_common) if obs else False
+        lat, lon, masked = (
+            mask_sensitive_coordinates(obs.latitude, obs.longitude, is_sens, public_view=True)
+            if obs
+            else (None, None, False)
+        )
         anns = session.execute(
             select(ReviewerAnnotation).where(ReviewerAnnotation.research_case_id == c.id)
         ).scalars().all()
@@ -87,8 +105,9 @@ def list_research_cases(status: str | None = None, session: Session = Depends(ge
                     "modality": obs.modality,
                     "original_source_file": obs.original_source_file,
                     "habitat": obs.habitat,
-                    "latitude": obs.latitude,
-                    "longitude": obs.longitude,
+                    "latitude": lat,
+                    "longitude": lon,
+                    "coordinates_masked": masked,
                     "observed_at": obs.observed_at.isoformat() if obs.observed_at else None,
                 }
                 if obs

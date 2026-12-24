@@ -155,12 +155,15 @@ class BaseBiodiversityConnector(ABC):
                 "scientific_notice": "External records are supporting evidence only and do not automatically confirm AI detections.",
             }
         except Exception as exc:
-            logger.warning("Connector %s live query failed: %s", self.provider_name, exc)
+            from beyond_the_canopy.logging_config import redact_secrets
+
+            safe_err = redact_secrets(str(exc))
+            logger.warning("Connector %s live query failed: %s", self.provider_name, safe_err)
             return {
                 "provider": self.provider_name,
                 "status": "fallback_cache",
                 "cached_only": True,
-                "error": str(exc),
+                "error": safe_err,
                 "records": self.get_cached(session, query=query, limit=limit),
             }
 

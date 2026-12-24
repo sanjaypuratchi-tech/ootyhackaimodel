@@ -68,6 +68,7 @@ def evaluate_any_dataset(input_path: Path, output_dir: Path, max_files: int = 50
     sensor_imported_total = 0
     y_true: list[str] = []
     y_pred: list[str] = []
+    top_k_predictions: list[list[str]] = []
     confidences: list[float] = []
     novelty_scores: list[float] = []
     latencies: list[float] = []
@@ -111,12 +112,21 @@ def evaluate_any_dataset(input_path: Path, output_dir: Path, max_files: int = 50
 
         top_p = res["predictions"][0] if res["predictions"] else {}
         pred_label = top_p.get("candidate_species") or "UNKNOWN"
+        unc = res.get("uncertainty") or {}
+        fused_novelty = unc.get("novelty_score")
+        eff_novelty = fused_novelty if fused_novelty is not None else top_p.get("novelty_score")
+        expl = top_p.get("explanation") or {}
+        top_5 = [c.get("common_name") for c in expl.get("top_5_candidates", []) if c.get("common_name")]
+        if not top_5:
+            top_5 = [pred_label]
+
         gt_label = gt_map.get(fpath.name)
         if gt_label:
             y_true.append(gt_label)
             y_pred.append(pred_label)
+            top_k_predictions.append(top_5)
             confidences.append(float(top_p.get("confidence_score") or 0.0))
-            novelty_scores.append(float(top_p.get("novelty_score") or 0.0))
+            novelty_scores.append(float(eff_novelty or 0.0))
 
         predictions_rows.append(
             {
@@ -147,6 +157,7 @@ def evaluate_any_dataset(input_path: Path, output_dir: Path, max_files: int = 50
             y_true=y_true,
             y_pred=y_pred,
             confidences=confidences,
+            top_k_predictions=top_k_predictions,
             novelty_scores=novelty_scores,
             latencies_ms=latencies,
         )

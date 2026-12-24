@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from sqlalchemy.orm import Session
 
 from beyond_the_canopy.config import get_settings
@@ -17,7 +19,8 @@ class EBirdConnector(BaseBiodiversityConnector):
         settings = get_settings()
         if not settings.ebird_api_key:
             raise RuntimeError("EBIRD_API_KEY is not configured in backend environment.")
-        region_code = query.strip().upper() if len(query.strip()) <= 8 else "US"
+        raw_code = query.strip().upper()
+        region_code = raw_code if re.fullmatch(r"[A-Z0-9-]{2,8}", raw_code) else "US"
         data = self._get_json(
             f"https://api.ebird.org/v2/data/obs/{region_code}/recent",
             params={"maxResults": min(limit, 25)},

@@ -99,9 +99,15 @@ class AdaptionService:
             }
 
         if file_path:
+            from pathlib import Path
+
+            resolved_fp = Path(file_path).expanduser().resolve()
+            allowed_roots = [settings.data_dir.resolve(), settings.storage_dir.resolve(), Path.cwd().resolve()]
+            if not any(resolved_fp == r or r in resolved_fp.parents for r in allowed_roots):
+                raise PermissionError("Upload blocked: file_path must reside inside the workspace data or storage directory.")
             try:
                 client = self._build_client()
-                with open(file_path, "rb") as fh:
+                with resolved_fp.open("rb") as fh:
                     resp = client.datasets.upload_file(file=fh, name=dataset_name)
                 ds_id = getattr(resp, "id", None) or (resp.get("id") if isinstance(resp, dict) else None)
                 return {
@@ -188,18 +194,33 @@ class AdaptionService:
             )
         )
         remote_exp_id = None
-        if use_cloud and config.get("dataset_id"):
+        if use_cloud:
             try:
                 client = self._build_client()
-                models_resp = client.autoscientist.list_models()
-                config = {**config, "available_autoscientist_models": len(list(models_resp)) if models_resp else 0}
-                status = "cloud_validated_ready"
+                if hasattr(client, "responses"):
+                    prompt = (
+                        f"You are an ecological research assistant for Beyond the Canopy (OOTY HACKS 2026). "
+                        f"Experiment: {experiment_name} (task={task_type}). "
+                        f"Context: {config}. "
+                        "Provide a concise 3-point scientific hypothesis & active-learning verification plan "
+                        "for unfamiliar wildlife observations without fabricating species identities."
+                    )
+                    resp = client.responses.create(model="qwen3.5-397b", input=prompt)
+                    out_text = getattr(resp, "output_text", None) or str(resp)
+                    config = {**config, "adaption_reasoning_plan": out_text[:2000]}
+                    remote_exp_id = getattr(resp, "id", None)
+                    status = "cloud_completed"
+                elif config.get("dataset_id") and hasattr(client, "autoscientist"):
+                    models_resp = client.autoscientist.list_models()
+                    config = {**config, "available_autoscientist_models": len(list(models_resp)) if models_resp else 0}
+                    status = "cloud_validated_ready"
             except Exception as exc:
                 status = "local_training_recommended"
-                msg = redact_secrets(f"AutoScientist API call failed ({exc}); fell back to local GPU trainer.")
+                msg = redact_secrets(f"Adaption API call failed ({exc}); fell back to local GPU trainer.")
 
         exp = AdaptionExperiment(
             experiment_name=experiment_name,
+            external_experiment_id=remote_exp_id,
             workflow_type=workflow,
             status=status,
             user_upload_approved=user_upload_approved,

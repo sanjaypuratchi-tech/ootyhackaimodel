@@ -33,7 +33,9 @@ def _get_connectors() -> dict[str, Any]:
 
 @router.get("/api/ecology/map")
 def get_ecological_map(public_view: bool = True, session: Session = Depends(get_db)) -> dict[str, Any]:
-    return build_ecological_map_data(session=session, public_view=public_view)
+    # Enforce coordinate masking unless explicitly running in local debug mode
+    effective_public_view = True if not get_settings().debug else public_view
+    return build_ecological_map_data(session=session, public_view=effective_public_view)
 
 
 @router.get("/api/ecology/species-lookup")

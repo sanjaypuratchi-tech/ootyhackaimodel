@@ -283,8 +283,9 @@ def _profile_sqlite(path: Path) -> dict[str, Any]:
         cur = conn.cursor()
         tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         for tbl in tables[:30]:
-            cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
-            count = cur.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+            safe_tbl = str(tbl).replace('"', '""')
+            cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{safe_tbl}")').fetchall()]
+            count = cur.execute(f'SELECT COUNT(*) FROM "{safe_tbl}"').fetchone()[0]
             profile["tables"][tbl] = {"columns": cols, "row_count": count}
         conn.close()
     except Exception as exc:

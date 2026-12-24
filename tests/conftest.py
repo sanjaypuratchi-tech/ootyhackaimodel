@@ -77,7 +77,7 @@ def make_radiometric_thermal_tiff_bytes(width: int = 96, height: int = 96) -> by
     # 16-bit centi-Kelvin radiometric array (~293.15 K = 20 C background, ~310.15 K = 37 C warm animal hotspot)
     arr = np.full((height, width), 29315, dtype=np.uint16)
     arr[32:56, 36:60] = 31015
-    img = Image.fromarray(arr, mode="I;16")
+    img = Image.fromarray(arr)
     buf = io.BytesIO()
     img.save(buf, format="TIFF")
     return buf.getvalue()

@@ -33,6 +33,14 @@ def optimize_field_verification_sites(
     df = predictions_df.copy()
     w0 = df[df["wave"] == "W0"].set_index(["site_id", "species_id"])
     w3 = df[df["wave"] == "W3"].set_index(["site_id", "species_id"])
+    # Peak local-loss risk across all transition waves (W1..W3) so earlier losses aren't missed
+    max_loss_all = (
+        df[df["wave"] != "W0"]
+        .groupby(["site_id", "species_id"])["local_loss_prob"]
+        .max()
+        .reindex(w3.index)
+        .fillna(w3["local_loss_prob"])
+    )
 
     # Per (site, species) expected value of verification
     sp_val = pd.DataFrame(
@@ -40,8 +48,8 @@ def optimize_field_verification_sites(
             "conservation_weight": w3["conservation_weight"],
             "occ_entropy": w3["occupancy_entropy"],
             "ci_width": w3["ci_width"],
-            "loss_uncertainty": w3["local_loss_prob"] * (1.0 - w3["local_loss_prob"]) * 4.0,
-            "local_loss_risk": w3["local_loss_prob"],
+            "loss_uncertainty": max_loss_all * (1.0 - max_loss_all) * 4.0,
+            "local_loss_risk": max_loss_all,
             "bias_discrepancy": (
                 (w3["occupancy_prob"] - w0["occupancy_prob"])
                 - (w3["raw_detection_rate"].fillna(0.0) - w0["raw_detection_rate"].fillna(0.0))
@@ -57,10 +65,11 @@ def optimize_field_verification_sites(
 
     # Composite scientific information gain score weighted by conservation importance
     sp_val["info_value"] = sp_val["conservation_weight"] * (
-        0.30 * sp_val["occ_entropy"]
-        + 0.20 * sp_val["ci_width"]
-        + 0.20 * sp_val["local_loss_risk"]
-        + 0.15 * sp_val["bias_discrepancy"]
+        0.26 * sp_val["occ_entropy"]
+        + 0.18 * sp_val["ci_width"]
+        + 0.18 * sp_val["local_loss_risk"]
+        + 0.10 * sp_val["loss_uncertainty"]
+        + 0.13 * sp_val["bias_discrepancy"]
         + 0.10 * sp_val["habitat_shift"]
         + 0.05 * sp_val["missingness"]
     )

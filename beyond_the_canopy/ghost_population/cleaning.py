@@ -64,9 +64,21 @@ class CleanedGhostDatasets:
 
 def extract_archive_if_needed(archive_path: Path | None, raw_dir: Path) -> Path:
     raw_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = raw_dir.resolve()
     if archive_path is not None and archive_path.exists():
         with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(raw_dir)
+            for member in zf.infolist():
+                target = (resolved_root / member.filename).resolve()
+                if target != resolved_root and resolved_root not in target.parents:
+                    raise ValueError(f"Unsafe archive member path detected: {member.filename}")
+            zf.extractall(resolved_root)
+        # If the archive had a nested folder (e.g. PS2_THE_GHOST_POPULATION_Datasets_Final/sites.csv),
+        # flatten the required CSVs into raw_dir so downstream steps always find them.
+        for fname in REQUIRED_FILES:
+            if not (raw_dir / fname).exists():
+                matches = [p for p in raw_dir.rglob(fname) if p.is_file()]
+                if matches:
+                    (raw_dir / fname).write_bytes(matches[0].read_bytes())
     for fname in REQUIRED_FILES:
         if not (raw_dir / fname).exists():
             raise FileNotFoundError(f"Missing required Ghost Population file: {raw_dir / fname}")

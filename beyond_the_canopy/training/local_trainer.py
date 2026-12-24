@@ -76,6 +76,11 @@ def _discover_labelled_samples(dataset_path: Path, modality: str) -> list[tuple[
             fp = Path(str(fp_raw))
             if not fp.is_absolute():
                 fp = (base_dir / fp).resolve()
+            else:
+                fp = fp.resolve()
+            resolved_base = base_dir.resolve()
+            if resolved_base not in fp.parents and fp != resolved_base:
+                continue
             if fp.exists() and fp.suffix.lower() in exts:
                 samples.append((fp, str(lbl_raw).strip()))
         return samples
@@ -119,7 +124,7 @@ def train_local_specialist_head(
         )
 
     reg = get_model_registry()
-    adapter = reg.get("vision_recognition" if modality == "image" else "birdnet_analyzer")
+    adapter = reg.get("wildlife_vision_adapter" if modality == "image" else "birdnet_analyzer")
     adapter.ensure_loaded()
 
     embeddings: list[np.ndarray] = []
@@ -181,7 +186,7 @@ def train_local_specialist_head(
     np.savez(
         versioned_npz,
         prototypes=prototypes,
-        classes=np.array(classes, dtype=object),
+        classes=np.array(classes, dtype=str),
     )
 
     meta = {
@@ -207,7 +212,7 @@ def train_local_specialist_head(
         np.savez(
             active_specialist_path(modality),
             prototypes=prototypes,
-            classes=np.array(classes, dtype=object),
+            classes=np.array(classes, dtype=str),
         )
         active_specialist_meta_path(modality).write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -223,9 +228,9 @@ def query_active_specialist_head(modality: str, embedding: np.ndarray | None) ->
     if not npz_path.exists():
         return None
     try:
-        data = np.load(npz_path, allow_pickle=True)
-        prototypes = data["prototypes"].astype(np.float32)
-        classes = [str(c) for c in data["classes"].tolist()]
+        with np.load(npz_path, allow_pickle=False) as data:
+            prototypes = data["prototypes"].astype(np.float32)
+            classes = [str(c) for c in data["classes"].tolist()]
         if prototypes.shape[1] != embedding.size or not classes:
             return None
         norm = float(np.linalg.norm(embedding))

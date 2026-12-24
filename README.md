@@ -12,8 +12,8 @@ Beyond the Canopy is a local-first, offline-capable, GPU-accelerated wildlife in
 ```mermaid
 flowchart LR
     U[Any Dataset / Upload<br/>JPG, PNG, TIFF, WAV, FLAC, MP3,<br/>Thermal TIFF, CSV/JSON/SQLite] --> ING[Universal Ingestion &<br/>Canonical Schema]
-    ING --> V[Vision Adapter<br/>YOLOv8n + BioCLIP ToL-10M<br/>512-d Embeddings]
-    ING --> A[Bioacoustic Adapter<br/>PANNs CNN14 + BirdNET<br/>Librosa + scikit-maad<br/>2048-d Embeddings]
+    ING --> V[Vision Adapter<br/>YOLOv8n + BioCLIP ToL-10M<br/>+ OpenCLIP ViT-B-16]
+    ING --> A[Bioacoustic Adapter<br/>LAION-CLAP + PANNs CNN14<br/>+ BirdNET + scikit-maad]
     ING --> T[Thermal Adapter<br/>16-bit Radiometric<br/>Hotspot Analysis]
     ING --> S[Sensor Framework<br/>Ultrasonic / Env / GPS / Sonar]
     V & A & T & S --> FUS[Modality-Aware Fusion<br/>5 Separate Scores]
@@ -46,15 +46,14 @@ Open **http://127.0.0.1:8000** (or **http://127.0.0.1:8000/docs** for OpenAPI).
 
 ### 3. Ghost Population Bonus Mission (100% Offline)
 
-- **API**: `POST /api/ghost/run`, `GET /api/ghost/summary`, `GET /api/ghost/cal-blind-split`, `GET /api/ghost/occupancy`, `GET /api/ghost/sampling-bias`, `POST /api/ghost/optimise`.
+- **API**: `POST /api/ghost/run`, `POST /api/ghost/upload-zip`, `GET /api/ghost/summary`, `GET /api/ghost/cal-blind-split`, `GET /api/ghost/occupancy`, `GET /api/ghost/sampling-bias`, `POST /api/ghost/optimise`.
 - **Measured 5-Fold Site-Grouped CAL Cross-Validation (0 BLIND sites leaked)**:
-  - **Dynamic Occupancy HMM AUROC**: `0.9591` (vs. Naive Raw Detection Baseline `0.8903`, **+0.0687**)
-  - **Brier Score**: `0.0874` (vs. Naive `0.2915`, **70% reduction**)
-  - **Macro F1**: `0.8857` (vs. Naive `0.7344`, **+0.1513**) | **Calibration ECE**: `0.0638`
-  - **Firmware F1→F2 Bias**: False-positive rate doubled (`3.87% → 8.83%`), creating a false naive increase in `SOUTH` (`+0.0232`) while true occupancy declined (`-0.0366`).
-  - **30-Unit Field Verification Plan (SciPy HiGHS MILP)**: `24 sites` selected (`NORTH: 11, CENTRAL: 6, SOUTH: 7`), exact budget `30 / 30`, all regional constraints satisfied.
+  - **Dynamic Occupancy HMM AUROC**: `0.9483` (vs. Naive Raw Detection Baseline `0.8903`, **+0.0580**)
+  - **Brier Score**: `0.0899` | **Macro F1**: `0.8787` | **Calibration ECE**: `0.0413`
+  - **Firmware F1→F2 Bias**: False-positive rate more than doubled under F2, creating a misleading naive increase in `SOUTH` (`+0.0232`) while true bias-corrected occupancy declined (`-0.0395`).
+  - **30-Unit Field Verification Plan (SciPy HiGHS MILP)**: `25 sites` selected (`NORTH: 10, CENTRAL: 6, SOUTH: 9`), exact budget `30 / 30`, all regional constraints satisfied.
 
-### 3. Evaluate ANY Arbitrary Dataset via CLI (Format-Agnostic)
+### 4. Evaluate ANY Arbitrary Dataset via CLI (Format-Agnostic)
 
 The evaluator accepts **any folder or file** (nested or flat, with or without class folders, mixing images, audio, thermal TIFFs, sensor CSVs, and CSV/JSON/JSONL/SQLite metadata):
 
@@ -67,10 +66,17 @@ Outputs generated automatically:
 - `evaluation_output/predictions.csv` — Per-file species prediction, scientific name, confidence, novelty, quality, and review flag.
 - `evaluation_output/dataset_manifest.json` — Recursive format inventory, inferred column mappings, and duplicate file detection.
 
-### 4. Run Automated Verification Suite (Tests A–L)
+### 5. Run Automated Verification Suite (28 Tests)
 
 ```bash
 pytest -v
+```
+
+### 6. Containerized Deployment (Docker)
+
+```bash
+docker build -t beyond-the-canopy .
+docker run -p 8000:8000 beyond-the-canopy
 ```
 
 ---

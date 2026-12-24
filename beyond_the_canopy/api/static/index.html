@@ -10,8 +10,8 @@
   <header class="header">
     <div class="header-inner">
       <div class="brand">
-        <span class="brand-name">beyond_the_canopy</span>
-        <span class="brand-sub">wildlife field assistant</span>
+        <span class="brand-name">Beyond the Canopy</span>
+        <span class="brand-sub">Multimodal Wildlife Intelligence &amp; Bioacoustics Field Journal</span>
       </div>
       <div class="header-right">
         <span id="location-pill" class="pill">Location: Not set</span>
@@ -21,14 +21,14 @@
       </div>
     </div>
     <nav class="tabs" id="nav-tabs">
-      <button class="tab-btn active" data-view="identify">01 Identify</button>
-      <button class="tab-btn" data-view="ghost">02 Ghost Population</button>
-      <button class="tab-btn" data-view="habitat">03 Habitat &amp; Range</button>
-      <button class="tab-btn" data-view="unknown">04 Unknown Species</button>
-      <button class="tab-btn" data-view="sensors">05 Sensors &amp; Risk</button>
-      <button class="tab-btn" data-view="fusion">06 Combine &amp; Audio</button>
-      <button class="tab-btn" data-view="evaluator">07 AI Evaluator</button>
-      <button class="tab-btn" data-view="system">08 System &amp; Data</button>
+      <button class="tab-btn active" data-view="identify">Identify</button>
+      <button class="tab-btn" data-view="ghost">Ghost Population</button>
+      <button class="tab-btn" data-view="habitat">Habitat &amp; Range</button>
+      <button class="tab-btn" data-view="unknown">Unknown Species</button>
+      <button class="tab-btn" data-view="sensors">Sensors &amp; Risk</button>
+      <button class="tab-btn" data-view="fusion">Evidence Fusion</button>
+      <button class="tab-btn" data-view="evaluator">AI Evaluator</button>
+      <button class="tab-btn" data-view="system">System &amp; Adaption</button>
     </nav>
   </header>
 
@@ -67,9 +67,9 @@
             <option value="video">Wildlife Video (Multi-Animal Tracking)</option>
             <option value="thermal">Thermal Camera Image</option>
           </select>
-          <input type="number" step="any" id="user-lat" placeholder="Latitude (optional)" style="width:155px;" />
-          <input type="number" step="any" id="user-lon" placeholder="Longitude (optional)" style="width:155px;" />
-          <input type="text" id="user-habitat" placeholder="Habitat (e.g. shola forest)" style="width:190px;" />
+          <input type="number" step="any" id="user-lat" placeholder="Latitude" style="width:140px;" />
+          <input type="number" step="any" id="user-lon" placeholder="Longitude" style="width:140px;" />
+          <input type="text" id="user-habitat" placeholder="Habitat (e.g. shola forest)" style="width:200px;" />
           <button class="btn primary" onclick="identifyUpload()">Analyse Now</button>
         </div>
 
@@ -83,6 +83,7 @@
           </div>
           <div id="biogeography-panel"></div>
           <div id="deep-analysis-panel"></div>
+          <div id="save-choice-bar" class="row" style="margin-top:12px;padding:12px 14px;border-radius:8px;background:var(--bg-panel);border:1px solid var(--border);justify-content:space-between;"></div>
           <div id="feedback-bar" class="row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);"></div>
           <details>
             <summary>Expand raw technical JSON &amp; developer diagnostics</summary>
@@ -98,7 +99,10 @@
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-top:0;">
           <h3 style="margin:0;">Recent Field Sightings</h3>
-          <button class="btn secondary" onclick="loadDashboard()">Refresh</button>
+          <div class="row" style="margin:0;">
+            <button class="btn secondary sm" onclick="loadDashboard()">Refresh</button>
+            <button class="btn secondary sm" onclick="clearObservationHistory()">Clear History</button>
+          </div>
         </div>
         <div id="recent-observations"></div>
       </div>
@@ -112,7 +116,12 @@
             <h2 style="margin:0 0 4px;">The Ghost Population — Sampling-Bias Correction &amp; Occupancy</h2>
             <p class="muted" style="margin:0;">Multi-season dynamic occupancy HMM separating genuine local loss from firmware (F1→F2), rain, noise, and uptime bias. Runs 100% offline.</p>
           </div>
-          <button class="btn primary" onclick="loadGhostPopulation()">Refresh Reports</button>
+          <div class="row" style="margin:0;">
+            <input type="file" id="ghost-zip-file" accept=".zip" style="display:none;" onchange="uploadGhostZip()" />
+            <button class="btn secondary" onclick="document.getElementById('ghost-zip-file').click()">Upload Dataset ZIP</button>
+            <button class="btn primary" onclick="runGhostPopulationPipeline()">Run Pipeline Now</button>
+            <button class="btn secondary" onclick="loadGhostPopulation()">Refresh Reports</button>
+          </div>
         </div>
         <div class="stats-row" id="ghost-kpi-row" style="margin-top:14px;"></div>
         <div id="ghost-firmware-box"></div>
@@ -278,11 +287,19 @@
 
         <div class="card">
           <div class="row" style="justify-content:space-between;margin-top:0;">
-            <h3 style="margin:0;">Adaption Labs Active Learning</h3>
-            <button class="btn secondary" onclick="exportAdaptionDataset()">Export Cases (JSONL)</button>
+            <h3 style="margin:0;">Adaption AI Active Learning</h3>
+            <button class="btn secondary sm" onclick="exportAdaptionDataset()">Export Cases (JSONL)</button>
           </div>
-          <p class="muted">Optional research workflow. Local BioCLIP, YOLOv8n, and PANNs run independently without cloud keys.</p>
+          <p class="muted">Approval-gated Adaption Labs AutoScientist &amp; Adaptive Data integration. Local BioCLIP, YOLOv8n, and PANNs run offline without cloud keys.</p>
           <div id="adaption-health" class="muted mono" style="font-size:0.78rem;"></div>
+          <div class="row" style="margin-top:10px;">
+            <input type="text" id="adaption-exp-name" placeholder="Experiment name" style="flex:1;min-width:190px;" />
+            <label style="font-size:0.82rem;color:var(--muted);display:flex;align-items:center;gap:5px;">
+              <input type="checkbox" id="adaption-approve" /> Approve upload
+            </label>
+            <button class="btn primary sm" onclick="submitAdaptionExperiment()">Run Experiment</button>
+          </div>
+          <pre id="adaption-exp-result" class="raw-json" style="display:none;margin-top:8px;"></pre>
         </div>
       </div>
 

@@ -59,27 +59,36 @@ VALID_OUTCOMES = {
 }
 
 
+_NON_PREDICTIVE_CATEGORIES = {"embedding_extracted", "sensor_only"}
+
+
 def compute_model_disagreement(predictions: list[Prediction]) -> float:
-    """Measure disagreement across independent model predictions for the same observation."""
-    if len(predictions) <= 1:
+    """Measure disagreement across independent predictive models for the same observation."""
+    predictive = [p for p in predictions if p.decision_category not in _NON_PREDICTIVE_CATEGORIES]
+    if len(predictive) <= 1:
         return 0.0
-    labels = {p.candidate_species or p.decision_category for p in predictions}
+    labels = {p.candidate_species or p.decision_category for p in predictive}
     if len(labels) <= 1:
         return 0.0
-    return round(min(1.0, (len(labels) - 1) / float(len(predictions))), 4)
+    return round(min(1.0, (len(labels) - 1) / float(len(predictive))), 4)
 
 
 def compute_pyod_ood_score(
     session: Session,
     embedding: np.ndarray,
     modality: str,
+    exclude_observation_id: str | None = None,
 ) -> float | None:
-    """Compute statistical OOD novelty score [0, 1] using PyOD ECOD when >=6 reference vectors exist."""
+    """Compute statistical OOD novelty score [0, 1] using PyOD ECOD excluding the query observation."""
     if not HAS_PYOD or ECOD is None:
         return None
     vstore = PersistentVectorStore()
     records, matrix = vstore.load_vectors(session=session, modality=modality, limit=2000)
     q = np.asarray(embedding, dtype=np.float32).reshape(1, -1)
+    if exclude_observation_id and records:
+        keep_idx = [i for i, r in enumerate(records) if r.observation_id != exclude_observation_id]
+        records = [records[i] for i in keep_idx]
+        matrix = matrix[keep_idx] if keep_idx else np.empty((0, q.shape[1]), dtype=np.float32)
     if len(records) < 6 or matrix.shape[1] != q.shape[1]:
         return None
     try:
@@ -161,9 +170,15 @@ def evaluate_unknown_observation(
             for m in matches
         ]
         if matches:
-            nearest_dist = matches[0].distance
-            embedding_distance_novelty = 0.5 * base_novelty + 0.5 * min(1.0, max(0.0, nearest_dist))
-        pyod_ood_score = compute_pyod_ood_score(session, embedding, observation.modality)
+            k_near = min(3, len(matches))
+            mean_near_dist = float(np.mean([m.distance for m in matches[:k_near]]))
+            embedding_distance_novelty = 0.5 * base_novelty + 0.5 * min(1.0, max(0.0, mean_near_dist))
+        pyod_ood_score = compute_pyod_ood_score(
+            session,
+            embedding,
+            observation.modality,
+            exclude_observation_id=observation.id,
+        )
 
     if pyod_ood_score is not None:
         blended = 0.55 * embedding_distance_novelty + 0.25 * pyod_ood_score + 0.20 * disagreement
@@ -282,9 +297,25 @@ def run_unsupervised_clustering(
     coords_2d, projection_algo = project_embeddings_2d(unit_matrix)
 
     if len(records) >= 5:
+        # Reduce high-dimensional embeddings with PCA before Euclidean HDBSCAN to mitigate distance concentration
+        if unit_matrix.shape[1] > 32:
+            n_pca = min(32, len(records) - 1, unit_matrix.shape[1])
+            clust_input = PCA(n_components=n_pca, random_state=42).fit_transform(unit_matrix)
+        else:
+            clust_input = unit_matrix
         clusterer = HDBSCAN(min_cluster_size=max(2, min_cluster_size), metric="euclidean")
-        labels = clusterer.fit_predict(unit_matrix)
-        algo_name = "hdbscan"
+        labels = clusterer.fit_predict(clust_input)
+        algo_name = "hdbscan_pca" if unit_matrix.shape[1] > 32 else "hdbscan"
+        # Automatic fallback if HDBSCAN marks >85% of points as noise
+        if float(np.mean(labels < 0)) > 0.85:
+            fallback = AgglomerativeClustering(
+                n_clusters=None,
+                metric="cosine",
+                linkage="average",
+                distance_threshold=distance_threshold,
+            )
+            labels = fallback.fit_predict(unit_matrix)
+            algo_name = "agglomerative_cosine_fallback"
     else:
         clusterer = AgglomerativeClustering(
             n_clusters=None,

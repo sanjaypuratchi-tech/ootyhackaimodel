@@ -6,27 +6,39 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from beyond_the_canopy.audio.atomic_pipeline import extract_audio_segment_wav_bytes, run_atomic_audio_analysis
 from beyond_the_canopy.audio.spatial import estimate_spatial_audio_localisation
+from beyond_the_canopy.config import get_settings
 from beyond_the_canopy.db.database import get_db
 from beyond_the_canopy.db.models import (
     AudioFeature,
+    ClusterMember,
+    EmbeddingVector,
+    EvidenceLink,
     ImageFeature,
     MediaAsset,
     ModelRun,
     Observation,
     Prediction,
+    ResearchCase,
     ThermalFeature,
+    UnknownObservation,
 )
 from beyond_the_canopy.db.vector_store import PersistentVectorStore
 from beyond_the_canopy.ingestion.canonical import CanonicalObservationInput, create_canonical_observation
 from beyond_the_canopy.ingestion.discovery import extract_image_metadata
 from beyond_the_canopy.intelligence.biogeography import analyze_species_biogeography
+from beyond_the_canopy.intelligence.ecology import (
+    get_sensitive_species_sets,
+    is_observation_sensitive,
+    mask_sensitive_coordinates,
+    strip_gps_from_exif,
+)
 from beyond_the_canopy.intelligence.fusion import fuse_observations
 from beyond_the_canopy.intelligence.unknown_detection import evaluate_unknown_observation
 from beyond_the_canopy.models.registry import get_model_registry
@@ -38,6 +50,27 @@ router = APIRouter(prefix="/api/observations", tags=["observations"])
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+VIDEO_EXTS = {".mp4", ".mov", ".avi"}
+MAX_BATCH_FILES = 50
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int | None = None) -> bytes:
+    """Read an uploaded file in chunks while enforcing the configured maximum byte limit."""
+    limit = max_bytes if max_bytes is not None else get_settings().max_upload_bytes
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size of {limit // (1024 * 1024)} MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _infer_modality(filename: str, requested_modality: str | None) -> str:
@@ -342,7 +375,7 @@ async def upload_observation(
     is_demo_data: bool = Form(default=False),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    content = await file.read()
+    content = await _read_upload_bounded(file)
     try:
         return process_uploaded_observation(
             session=session,
@@ -370,11 +403,13 @@ async def batch_upload_observations(
     recording_group_id: str | None = Form(default=None),
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    if len(files) > MAX_BATCH_FILES:
+        raise HTTPException(status_code=400, detail=f"Batch upload limited to {MAX_BATCH_FILES} files per request.")
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     for f in files:
         try:
-            content = await f.read()
+            content = await _read_upload_bounded(f)
             res = process_uploaded_observation(
                 session=session,
                 content=content,
@@ -392,16 +427,19 @@ async def batch_upload_observations(
 @router.get("")
 def list_observations(
     modality: str | None = None,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=200),
     session: Session = Depends(get_db),
 ) -> list[dict[str, Any]]:
-    stmt = select(Observation).order_by(Observation.created_at.desc()).limit(min(limit, 200))
+    stmt = select(Observation).order_by(Observation.created_at.desc()).limit(limit)
     if modality:
         stmt = stmt.where(Observation.modality == modality)
     rows = session.execute(stmt).scalars().all()
+    sensitive_sci, sensitive_common = get_sensitive_species_sets(session)
     out: list[dict[str, Any]] = []
     for obs in rows:
         preds = session.execute(select(Prediction).where(Prediction.observation_id == obs.id)).scalars().all()
+        is_sens = is_observation_sensitive(obs, preds, sensitive_sci, sensitive_common)
+        lat, lon, masked = mask_sensitive_coordinates(obs.latitude, obs.longitude, is_sens, public_view=True)
         out.append(
             {
                 "id": obs.id,
@@ -411,8 +449,9 @@ def list_observations(
                 "species_label": obs.species_label,
                 "scientific_name": obs.scientific_name,
                 "observed_at": obs.observed_at.isoformat() if obs.observed_at else None,
-                "latitude": obs.latitude,
-                "longitude": obs.longitude,
+                "latitude": lat,
+                "longitude": lon,
+                "coordinates_masked": masked,
                 "habitat": obs.habitat,
                 "recording_group_id": obs.recording_group_id,
                 "licence": obs.licence,
@@ -436,6 +475,68 @@ def list_observations(
     return out
 
 
+@router.delete("")
+def clear_all_observations(session: Session = Depends(get_db)) -> dict[str, Any]:
+    """Clear all observation history and dependent inference records when requested by the user."""
+    count = len(session.execute(select(Observation.id)).scalars().all())
+    for model_cls in (
+        ResearchCase,
+        UnknownObservation,
+        ClusterMember,
+        EvidenceLink,
+        EmbeddingVector,
+        Prediction,
+        ModelRun,
+        AudioFeature,
+        ImageFeature,
+        ThermalFeature,
+        MediaAsset,
+        Observation,
+    ):
+        session.execute(delete(model_cls))
+    session.commit()
+    return {"cleared": True, "deleted_observations": count}
+
+
+@router.delete("/{observation_id}")
+def delete_observation(observation_id: str, session: Session = Depends(get_db)) -> dict[str, Any]:
+    """Discard a single observation and its linked records when the user chooses not to save it."""
+    obs = session.get(Observation, observation_id)
+    if obs is None:
+        raise HTTPException(status_code=404, detail="Observation not found.")
+    unk_ids = [
+        u.id
+        for u in session.execute(
+            select(UnknownObservation).where(UnknownObservation.observation_id == observation_id)
+        ).scalars().all()
+    ]
+    if unk_ids:
+        session.execute(delete(ResearchCase).where(ResearchCase.unknown_observation_id.in_(unk_ids)))
+        session.execute(delete(UnknownObservation).where(UnknownObservation.id.in_(unk_ids)))
+    asset_ids = [
+        a.id
+        for a in session.execute(select(MediaAsset).where(MediaAsset.observation_id == observation_id)).scalars().all()
+    ]
+    if asset_ids:
+        session.execute(delete(AudioFeature).where(AudioFeature.media_asset_id.in_(asset_ids)))
+        session.execute(delete(ImageFeature).where(ImageFeature.media_asset_id.in_(asset_ids)))
+        session.execute(delete(ThermalFeature).where(ThermalFeature.media_asset_id.in_(asset_ids)))
+    session.execute(delete(ClusterMember).where(ClusterMember.observation_id == observation_id))
+    session.execute(
+        delete(EvidenceLink).where(
+            (EvidenceLink.primary_observation_id == observation_id)
+            | (EvidenceLink.linked_observation_id == observation_id)
+        )
+    )
+    session.execute(delete(EmbeddingVector).where(EmbeddingVector.observation_id == observation_id))
+    session.execute(delete(Prediction).where(Prediction.observation_id == observation_id))
+    session.execute(delete(ModelRun).where(ModelRun.observation_id == observation_id))
+    session.execute(delete(MediaAsset).where(MediaAsset.observation_id == observation_id))
+    session.delete(obs)
+    session.commit()
+    return {"deleted": True, "observation_id": observation_id}
+
+
 @router.get("/{observation_id}")
 def get_observation_detail(observation_id: str, session: Session = Depends(get_db)) -> dict[str, Any]:
     obs = session.get(Observation, observation_id)
@@ -443,14 +544,18 @@ def get_observation_detail(observation_id: str, session: Session = Depends(get_d
         raise HTTPException(status_code=404, detail="Observation not found.")
     preds = session.execute(select(Prediction).where(Prediction.observation_id == obs.id)).scalars().all()
     assets = session.execute(select(MediaAsset).where(MediaAsset.observation_id == obs.id)).scalars().all()
+    sensitive_sci, sensitive_common = get_sensitive_species_sets(session)
+    is_sens = is_observation_sensitive(obs, preds, sensitive_sci, sensitive_common)
+    lat, lon, masked = mask_sensitive_coordinates(obs.latitude, obs.longitude, is_sens, public_view=True)
     return {
         "id": obs.id,
         "modality": obs.modality,
         "original_source_file": obs.original_source_file,
         "data_source": obs.data_source,
         "observed_at": obs.observed_at.isoformat() if obs.observed_at else None,
-        "latitude": obs.latitude,
-        "longitude": obs.longitude,
+        "latitude": lat,
+        "longitude": lon,
+        "coordinates_masked": masked,
         "habitat": obs.habitat,
         "licence": obs.licence,
         "attribution": obs.attribution,
@@ -464,7 +569,7 @@ def get_observation_detail(observation_id: str, session: Session = Depends(get_d
                 "original_filename": a.original_filename,
                 "sha256_hash": a.sha256_hash,
                 "file_size_bytes": a.file_size_bytes,
-                "exif_metadata": a.exif_metadata,
+                "exif_metadata": strip_gps_from_exif(a.exif_metadata) if is_sens else a.exif_metadata,
             }
             for a in assets
         ],
@@ -589,7 +694,12 @@ async def upload_and_track_video(
     session: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Decode MP4/MOV/AVI video, track multiple animals independently, and return per-track species & ethology timelines."""
-    content = await file.read()
+    vname = file.filename or "wildlife.mp4"
+    if Path(vname).suffix.lower() not in VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported video format. Allowed: .mp4, .mov, .avi.")
+    if mode not in ("efficient", "detailed", "high_accuracy", "fast"):
+        raise HTTPException(status_code=400, detail="Invalid video tracking mode.")
+    content = await _read_upload_bounded(file)
     storage = LocalMediaStorage()
     obs, asset = create_canonical_observation(
         session=session,
